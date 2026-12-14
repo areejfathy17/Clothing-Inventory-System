@@ -82,7 +82,7 @@ Google Apps Script (V8), HtmlService, Google Sheets, CacheService / LockService 
 
 ## My role
 
-Areej Fathy: I gathered the requirements with the client, scoped the work, and made the system design and business-rule decisions. I tested and accepted every stage, then deployed the system, wrote the handover and user guides, and delivered it. The implementation was done with AI-assisted development (Claude Code) under my direction and review.
+Areej Fathy: I gathered the requirements with the client, scoped the work, and made the system design and business-rule decisions. I tested and accepted every stage, then deployed the system, wrote the handover and user guides, and delivered it.
 
 ## Run it yourself
 
@@ -110,4 +110,4 @@ Local tests: `npm ci && npm test && npm run test:ui`.
 - فحص سلامة الأرصدة، وسجل تدقيق لكل عملية، وحماية العمليات من التكرار والانقطاع.
 - أكثر من 240 اختبارًا آليًا، إضافة إلى اختبارات تعمل داخل Apps Script.
 
-**دوري:** جمع المتطلبات مع العميل وتحديد نطاق العمل، واتخاذ قرارات التصميم وقواعد العمل، واختبار كل مرحلة واعتمادها، ثم النشر وكتابة دليلَي التسليم والمستخدم والتسليم النهائي. وتم التنفيذ البرمجي بمساعدة أدوات الذكاء الاصطناعي (Claude Code) تحت توجيهي ومراجعتي.
+**دوري:** جمع المتطلبات مع العميل وتحديد نطاق العمل، واتخاذ قرارات التصميم وقواعد العمل، واختبار كل مرحلة واعتمادها، ثم النشر وكتابة دليلَي التسليم والمستخدم والتسليم النهائي.
