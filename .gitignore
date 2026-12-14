@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Credentials and secrets (never commit)
+.clasprc.json
+.env
+*.env
+credentials*.json
+client_secret*.json
+
+# Logs and OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/*
+!.vscode/settings.json
+
+# clasp project binding (use .clasp.json.example)
+.clasp.json

@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <!-- Web font with graceful fallback: if Google Fonts is unreachable the app keeps working with system fonts. -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap">
+  <?!= include_('ui/Styles'); ?>
+</head>
+<body>
+  <div id="app"></div>
+  <div id="modal-root"></div>
+  <div id="toasts" aria-live="polite"></div>
+  <?!= include_('ui/js/Core'); ?>
+  <?!= include_('ui/js/Views'); ?>
+  <?!= include_('ui/js/Catalog'); ?>
+  <?!= include_('ui/js/Txn'); ?>
+  <?!= include_('ui/js/App'); ?>
+</body>
+</html>

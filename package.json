@@ -1,0 +1,16 @@
+{
+  "name": "clothing-inventory",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Clothing inventory management system (Google Apps Script + Google Sheets)",
+  "scripts": {
+    "test": "node --test",
+    "test:ui": "node tests/ui/smoke.js ."
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "jsdom": "24.1.3"
+  }
+}

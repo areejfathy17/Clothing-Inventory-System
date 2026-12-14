@@ -1,0 +1,203 @@
+<script>
+'use strict';
+/* ==========================================================================
+ * App shell, navigation and bootstrap.
+ * Navigation is in-memory (no URL hash): the app runs inside Google's iframe.
+ * ========================================================================== */
+var APP_VERSION = '1.0';
+var NAV = [
+  { group: 'القائمة الرئيسية' },
+  { route: 'home', label: 'الرئيسية', icon: 'home', title: 'الرئيسية', sub: 'نظرة عامة على النظام' },
+  { route: 'stock', label: 'المخزون والأرصدة', icon: 'layers', tone: 'tone-teal', perm: 'stock.view',
+    title: 'المخزون والأرصدة', sub: 'الأرصدة الحالية وحالة كل صنف ومقاس', desc: 'الأرصدة وحالة المخزون' },
+  { route: 'items', label: 'الأصناف', icon: 'box', tone: 'tone-blue', perm: 'items.view',
+    title: 'الأصناف', sub: 'إدارة أصناف الكسوة ومقاساتها', desc: 'الأصناف ومقاساتها وأرصدتها' },
+  { route: 'sizes', label: 'المقاسات', icon: 'sliders', tone: 'tone-slate', perm: 'items.view',
+    title: 'المقاسات', sub: 'مجموعات المقاسات والوحدات والمواسم', desc: 'مجموعات المقاسات' },
+  { route: 'in', label: 'التوريد', icon: 'truckIn', tone: 'tone-teal', perm: 'in.view',
+    title: 'التوريد', sub: 'إضافة كميات للمخزون وسجل عمليات التوريد', desc: 'إضافة كميات وسجل التوريد' },
+  { route: 'out', label: 'الصرف', icon: 'out', tone: 'tone-gold', perm: 'out.view',
+    title: 'الصرف', sub: 'صرف الكسوة مع معرفة المتبقي فورًا، وسجل عمليات الصرف', desc: 'صرف الكسوة ومعرفة المتبقي' },
+  { group: 'الإدارة', admin: true },
+  { route: 'users', label: 'المستخدمون والصلاحيات', icon: 'users', tone: 'tone-blue', admin: true,
+    title: 'المستخدمون والصلاحيات', sub: 'إدارة حسابات الموظفين وصلاحياتهم', desc: 'إدارة الحسابات والصلاحيات' },
+  { route: 'account', hidden: true, title: 'حسابي', sub: 'تغيير كلمة المرور' }
+];
+
+var root = document.getElementById('app');
+App.current = null;
+
+App.can = function (perm) {
+  var u = App.state.user;
+  if (!u) return false;
+  if (u.role === 'ADMIN') return true;
+  return !!(App.state.perms && App.state.perms[perm]);
+};
+
+function navAllowed(item) {
+  if (item.admin) return !!(App.state.user && App.state.user.role === 'ADMIN');
+  return !item.perm || App.can(item.perm);
+}
+
+App.persist = function () {
+  Store.set('auth', { token: App.state.token, user: App.state.user, perms: App.state.perms,
+                      session: App.state.session, lastLoginAt: App.state.lastLoginAt });
+};
+
+App.onLogin = function (data) {
+  App.state.token = data.token;
+  App.state.user = data.user;
+  App.state.perms = data.permissions || {};
+  App.state.session = data.session;
+  App.state.lastLoginAt = data.lastLoginAt || null;
+  App.persist();
+  Session.start(data.session && data.session.idleMinutes);
+  if (data.user.mustChangePassword) { App.go('force-password'); return; }
+  App.go('home');
+  toast(data.lastLoginAt ? 'آخر تسجيل دخول لك: ' + Fmt.dateTime(data.lastLoginAt) : 'مرحبًا بك، هذا أول تسجيل دخول لك.', '', 6000);
+};
+
+function resetState_() {
+  Session.stop();
+  App.state = { token: null, user: null, perms: {}, session: null };
+  App.cache = {};
+  Store.del('auth');
+  clear(document.getElementById('modal-root'));
+  App.current = null;
+  shell = null;
+}
+
+App.onSessionLost = function (err) {
+  resetState_();
+  App.views.login(root, err && err.message);
+};
+
+App.logout = function () {
+  var done = function () { resetState_(); App.views.login(root, 'تم تسجيل الخروج بنجاح.'); };
+  Api.call('auth.logout').then(done, done);
+};
+
+/* ---------------------------------------------------------------- shell */
+var shell = null, contentEl = null, navLinks = {}, headTitle = null, headSub = null;
+
+function buildShell() {
+  var u = App.state.user;
+  navLinks = {};
+  var nav = h('nav', { class: 'sb-nav', 'aria-label': 'القائمة الرئيسية' });
+  var pendingGroup = null;
+  NAV.forEach(function (item) {
+    if (item.hidden || !navAllowed(item)) return;
+    if (item.group) { pendingGroup = item.group; return; }
+    if (pendingGroup) { nav.appendChild(h('div', { class: 'sb-group' }, pendingGroup)); pendingGroup = null; }
+    var a = h('a', { class: 'sb-link', href: '#', role: 'link' }, icon(item.icon), h('span', null, item.label),
+      item.soon ? h('span', { class: 'soon' }, 'قريبًا') : null);
+    a.addEventListener('click', function (e) { e.preventDefault(); closeNav(); App.go(item.route); });
+    navLinks[item.route] = a;
+    nav.appendChild(a);
+  });
+
+  var logoutLink = h('a', { class: 'sb-link', href: '#', role: 'button' }, icon('logout', 'flip-rtl'), h('span', null, 'تسجيل الخروج'));
+  logoutLink.addEventListener('click', function (e) { e.preventDefault(); askLogout(); });
+
+  var menuBtn = h('button', { class: 'icon-btn menu-btn', type: 'button', 'aria-label': 'فتح القائمة' }, icon('menu'));
+  menuBtn.addEventListener('click', function () { shell.classList.add('nav-open'); scrim.classList.remove('hidden'); });
+  var scrim = h('div', { class: 'scrim hidden' });
+  scrim.addEventListener('click', closeNav);
+  function closeNav() { if (shell) shell.classList.remove('nav-open'); scrim.classList.add('hidden'); }
+
+  // user dropdown
+  var dd = h('div', { class: 'dropdown' });
+  var menu = null;
+  var chip = h('button', { class: 'user-chip', type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false' },
+    h('span', { class: 'avatar' }, Fmt.initials(u.fullName)),
+    h('span', { class: 'who-text' }, h('div', { class: 'nm' }, u.fullName),
+      h('div', { class: 'rl' }, u.role === 'ADMIN' ? 'مدير النظام' : (u.jobTitle || 'مستخدم'))),
+    icon('chevronDown'));
+  function closeMenu() { if (menu) { menu.remove(); menu = null; chip.setAttribute('aria-expanded', 'false'); } }
+  chip.addEventListener('click', function (e) {
+    e.stopPropagation();
+    if (menu) { closeMenu(); return; }
+    menu = h('div', { class: 'dropdown-menu', role: 'menu' },
+      h('button', { type: 'button', role: 'menuitem', onClick: function () { closeMenu(); App.go('account'); } }, icon('key'), 'تغيير كلمة المرور'),
+      h('div', { class: 'sep' }),
+      h('button', { type: 'button', role: 'menuitem', class: 'danger', onClick: function () { closeMenu(); askLogout(); } }, icon('logout', 'flip-rtl'), 'تسجيل الخروج'));
+    dd.appendChild(menu);
+    chip.setAttribute('aria-expanded', 'true');
+  });
+  document.addEventListener('click', closeMenu);
+  dd.appendChild(chip);
+
+  var today = new Date().toISOString();
+  headTitle = h('h1', null, '');
+  headSub = h('p', null, '');
+  contentEl = h('main', { class: 'content', id: 'content' });
+  shell = h('div', { class: 'shell' },
+    h('aside', { class: 'sidebar' },
+      h('div', { class: 'sb-brand' }, h('div', { class: 'tile' }, icon('shirt')),
+        h('div', null, h('b', null, 'الكسوة'), h('small', null, 'نظام إدارة المخزون'))),
+      nav,
+      h('div', { class: 'sb-foot' }, logoutLink, h('div', { class: 'ver' }, 'الإصدار ' + APP_VERSION))),
+    scrim,
+    h('div', { class: 'main' },
+      h('header', { class: 'header' },
+        h('div', { style: 'display:flex;align-items:center;gap:12px' }, menuBtn, h('div', { class: 'titles' }, headTitle, headSub)),
+        h('div', { class: 'tools' },
+          h('span', { class: 'chip', title: Fmt.hijri(today) }, icon('calendar'), Fmt.date(today)),
+          h('span', { class: 'divider-v' }),
+          dd)),
+      contentEl));
+  clear(root).appendChild(shell);
+}
+
+function askLogout() {
+  confirmDialog({ title: 'تسجيل الخروج', icon: 'logout', message: 'هل تريد تسجيل الخروج من النظام؟', ok: 'تسجيل الخروج' })
+    .then(function (ok) { if (ok) App.logout(); });
+}
+
+/* ---------------------------------------------------------------- router */
+App.go = function (route) {
+  if (!App.state.token) { App.views.login(root); return; }
+  if (route === 'force-password' || (App.state.user && App.state.user.mustChangePassword)) {
+    shell = null;
+    App.current = 'force-password';
+    App.views.forcePassword(root);
+    return;
+  }
+  if (!shell || !document.body.contains(shell)) buildShell();
+  var item = NAV.filter(function (n) { return n.route === route; })[0];
+  if (!item || !navAllowed(item)) { route = 'home'; item = NAV.filter(function (n) { return n.route === 'home'; })[0]; }
+  App.current = route;
+  Object.keys(navLinks).forEach(function (k) { navLinks[k].classList.toggle('active', k === route); });
+  headTitle.textContent = item.title || item.label;
+  headSub.textContent = item.sub || (item.soon ? 'هذا القسم قيد الإنشاء' : '');
+  if (route === 'users') App.views.users(contentEl);
+  else if (route === 'items') App.views.items(contentEl);
+  else if (route === 'sizes') App.views.sizes(contentEl);
+  else if (route === 'stock') App.views.stock(contentEl);
+  else if (route === 'in') App.views.in(contentEl);
+  else if (route === 'out') App.views.out(contentEl);
+  else if (route === 'account') App.views.account(contentEl);
+  else if (item.soon) App.views.soon(contentEl, item);
+  else App.views.home(contentEl);
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+};
+
+/* ---------------------------------------------------------------- bootstrap */
+(function boot() {
+  var saved = Store.get('auth');
+  if (!saved || !saved.token) { App.views.login(root); return; }
+  App.state.token = saved.token;
+  clear(root).appendChild(h('div', { class: 'boot' }, h('div', { class: 'brand-tile' }, icon('shirt')), 'جارٍ التحقق من الجلسة…'));
+  Api.call('auth.me').then(function (d) {
+    App.state.user = d.user;
+    App.state.perms = d.permissions || {};
+    App.state.session = d.session;
+    App.state.lastLoginAt = saved.lastLoginAt || null;
+    App.persist();
+    Session.start(d.session && d.session.idleMinutes);
+    App.go(d.user.mustChangePassword ? 'force-password' : 'home');
+  }).catch(function (e) {
+    if (App.state.token) { resetState_(); App.views.login(root, e && e.message); }
+  });
+})();
+</script>

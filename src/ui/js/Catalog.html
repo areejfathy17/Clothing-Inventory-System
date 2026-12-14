@@ -1,0 +1,879 @@
+<script>
+'use strict';
+/* ==========================================================================
+ * Catalog views: items, sizes (groups, units, seasons), stock.
+ * Data comes from one request per screen; the last result is cached
+ * client-side and shown instantly on the next visit (stale-while-revalidate).
+ * ========================================================================== */
+
+function selectEl(id, options, value, attrs) {
+  var s = h('select', Object.assign({ id: id, class: 'select' }, attrs || {}),
+    options.map(function (o) { return h('option', { value: o.value }, o.label); }));
+  if (value !== undefined && value !== null) s.value = value;
+  return s;
+}
+function iconBtn(ic, tip, fn, cls) {
+  return h('button', { class: 'icon-btn' + (cls ? ' ' + cls : ''), type: 'button', 'data-tip': tip, 'aria-label': tip,
+    onClick: function (e) { e.stopPropagation(); fn(); } }, icon(ic));
+}
+/** «صنف واحد / صنفان / 3 أصناف / 12 صنفًا» and the same for sizes. */
+function countItemsWord(n) { return n === 0 ? 'لا يوجد' : n === 1 ? 'صنف واحد' : n === 2 ? 'صنفان' : n <= 10 ? n + ' أصناف' : n + ' صنفًا'; }
+function countSizesWord(n) { return n === 0 ? 'لا يوجد' : n === 1 ? 'مقاس واحد' : n === 2 ? 'مقاسان' : n <= 10 ? n + ' مقاسات' : n + ' مقاسًا'; }
+
+/* ------------------------------------------------------------------ side drawer */
+function openDrawer(title, sub, body, actions) {
+  var root = document.getElementById('modal-root');
+  var back = h('div', { class: 'drawer-backdrop' });
+  var closeBtn = h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'إغلاق' }, icon('x'));
+  var drawer = h('aside', { class: 'drawer', role: 'dialog', 'aria-modal': 'true' },
+    h('div', { class: 'drawer-head' }, h('div', { style: 'flex:1' }, h('h3', null, title), sub ? h('div', { style: 'margin-top:6px' }, sub) : null), closeBtn),
+    h('div', { class: 'drawer-body' }, body),
+    actions ? h('div', { class: 'modal-foot' }, actions) : null);
+  function close() { back.remove(); drawer.remove(); document.removeEventListener('keydown', onKey); }
+  function onKey(e) { if (e.key === 'Escape') close(); }
+  back.addEventListener('click', close);
+  closeBtn.addEventListener('click', close);
+  document.addEventListener('keydown', onKey);
+  root.appendChild(back); root.appendChild(drawer);
+  return close;
+}
+
+/**
+ * «المقاسات والحد الأدنى» of one item (items.manage): which sizes of its group are on, and a
+ * minimum per size. Shared by the items screen and the IN form («+ تفعيل مقاس آخر»).
+ */
+function openSizesModal(it, ref, onSaved) {
+  var g = ref.groups.filter(function (x) { return x.groupId === it.groupId; })[0];
+  var bySize = {};
+  it.sizes.forEach(function (z) { bySize[z.sizeId] = z; });
+  var on = {}, mins = {};
+  var tbody = h('tbody');
+  var err = h('div');
+  (g ? g.sizes.filter(function (z) { return z.status === 'ACTIVE'; }) : []).forEach(function (z) {
+    var cur = bySize[z.sizeId];
+    on[z.sizeId] = !!(cur && cur.skuStatus === 'ACTIVE');
+    var cb = h('input', { type: 'checkbox', checked: on[z.sizeId], 'aria-label': 'تفعيل ' + z.label });
+    cb.addEventListener('change', function () { on[z.sizeId] = cb.checked; });
+    var minIn = h('input', { class: 'input', type: 'number', min: '0', step: '1', dir: 'ltr', style: 'min-height:38px;width:110px',
+                             placeholder: String(it.minStock), value: cur && cur.override !== null && cur.override !== undefined && cur.override !== '' ? String(cur.override) : '',
+                             disabled: !cur });
+    if (cur) minIn.addEventListener('input', function () { mins[cur.skuId] = minIn.value; });
+    tbody.appendChild(h('tr', null, h('td', null, h('label', { class: 'switch' }, cb, h('span', { class: 'track' }))), h('td', null, h('b', null, z.label)),
+      h('td', null, cur ? h('span', { class: 'qty' }, Fmt.num(cur.qty)) : h('span', { class: 'muted' }, '—')), h('td', null, minIn)));
+  });
+  var idem = uuid();
+  openModal({
+    title: 'مقاسات «' + it.name + '»', icon: 'layers', wide: true,
+    body: h('div', null, err,
+      h('div', { class: 'alert info' }, icon('info'), h('div', null, 'لا يمكن إيقاف مقاس عليه رصيد. اترك الحد الأدنى فارغًا ليُطبَّق حد الصنف (' + it.minStock + ').')),
+      h('div', { class: 'table-wrap', style: 'border:1px solid var(--border);border-radius:14px' }, h('table', { class: 'tbl' },
+        h('thead', null, h('tr', null, h('th', null, 'مفعّل'), h('th', null, 'المقاس'), h('th', null, 'الرصيد'), h('th', null, 'حد أدنى خاص'))), tbody))),
+    actions: [{ label: 'حفظ', kind: 'primary', icon: 'check', onClick: function () {
+      clear(err);
+      var sizeIds = Object.keys(on).filter(function (k) { return on[k]; });
+      return Api.call('items.setSizes', { itemId: it.itemId, version: it.version, sizeIds: sizeIds, minOverrides: mins }, { write: true, idem: idem })
+        .then(function () { toast('تم حفظ المقاسات.', 'success'); App.cache.itemsPage = null; App.cache.stockPage = null; if (onSaved) onSaved(); })
+        .catch(function (e) { showError(err, e); return Promise.reject(e); });
+    } }, { label: 'إلغاء' }]
+  });
+}
+
+/* ==================================================================== ITEMS */
+App.views.items = function (el) {
+  var canManage = App.can('items.manage');
+  var data = null;
+  var search = inputControl('it-search', 'search', { type: 'search', placeholder: 'ابحث باسم الصنف أو اسمه البديل…' });
+  var fCat = selectEl('it-cat', [{ value: '', label: 'كل الفئات' }, { value: 'M', label: 'ذكور' }, { value: 'F', label: 'إناث' }], '', { class: 'select select-sm', style: 'width:auto' });
+  var fSeason = selectEl('it-season', [{ value: '', label: 'كل المواسم' }], '', { class: 'select select-sm', style: 'width:auto' });
+  var fStatus = selectEl('it-status', [{ value: 'ACTIVE', label: 'النشطة' }, { value: 'ARCHIVED', label: 'المؤرشفة' }, { value: '', label: 'الكل' }], 'ACTIVE',
+                         { class: 'select select-sm', style: 'width:auto' });
+  var count = h('span', { class: 'count' });
+  var body = h('div', { class: 'table-wrap' }, skeletonRows(5));
+  var addBtn = canManage ? h('button', { class: 'btn btn-primary', type: 'button', onClick: function () { if (data) itemForm(null); } }, icon('plus'), 'إضافة صنف') : null;
+  var clearer = filterClearer([
+    { active: function () { return !!search.input.value.trim(); }, reset: function () { search.input.value = ''; } },
+    { active: function () { return !!fCat.value; }, reset: function () { fCat.value = ''; } },
+    { active: function () { return !!fSeason.value; }, reset: function () { fSeason.value = ''; } },
+    { active: function () { return fStatus.value !== 'ACTIVE'; }, reset: function () { fStatus.value = 'ACTIVE'; } }
+  ], function () { if (data) render(); });
+
+  clear(el).appendChild(h('div', { class: 'page card' },
+    h('div', { class: 'card-head' }, h('div', null, h('h3', null, 'الأصناف'), h('p', null, 'أصناف الكسوة ومقاساتها وأرصدتها')), addBtn),
+    h('div', { class: 'toolbar' }, h('div', { class: 'grow' }, search), fCat, fSeason, fStatus, clearer.el, count),
+    body));
+
+  function load() {
+    if (App.cache.itemsPage) { data = App.cache.itemsPage; fillFilters(); render(); }
+    else clear(body).appendChild(skeletonRows(5));
+    return Api.call('items.page').then(function (d) { data = d; App.cache.itemsPage = d; fillFilters(); render(); })
+      .catch(function (e) { if (!data) clear(body).appendChild(h('div', { class: 'card-body' }, errorBox(e))); else toast(e.message, 'error'); });
+  }
+  function fillFilters() {
+    var cur = fSeason.value;
+    clear(fSeason).appendChild(h('option', { value: '' }, 'كل المواسم'));
+    data.ref.seasons.forEach(function (s) { fSeason.appendChild(h('option', { value: s.seasonId }, s.name)); });
+    fSeason.value = cur;
+  }
+  function render() {
+    var q = search.input.value.trim();
+    var rows = data.items.filter(function (it) {
+      if (fStatus.value && it.status !== fStatus.value) return false;
+      if (fCat.value && it.category !== fCat.value) return false;
+      if (fSeason.value && it.seasonId !== fSeason.value) return false;
+      if (!q) return true;
+      var kq = Norm.key(q);
+      return Norm.key(it.name).indexOf(kq) >= 0 || Norm.split(it.aliases).some(function (a) { return Norm.key(a).indexOf(kq) >= 0; });
+    }).sort(function (a, b) { return a.name.localeCompare(b.name, 'ar'); });
+    count.textContent = 'عرض ' + rows.length + ' من ' + data.items.length + ' صنف';
+    clearer.update();
+    if (!rows.length) {
+      clear(body).appendChild(data.items.length ? clearer.empty('لا توجد أصناف مطابقة', 'جرّب تغيير البحث أو التصفية.')
+        : emptyState('box', 'لا توجد أصناف بعد', canManage ? 'ابدأ بإضافة أول صنف من زر «إضافة صنف».' : ''));
+      return;
+    }
+    var tbody = h('tbody');
+    rows.forEach(function (it, i) {
+      var tr = h('tr', { class: 'clickable' + (it.status !== 'ACTIVE' ? ' archived' : '') },
+        h('td', null, h('div', { class: 'item-name' }, h('b', null, it.name), it.aliases ? h('small', null, 'أسماء بديلة: ' + it.aliases) : null)),
+        h('td', null, categoryPill(it.category)),
+        h('td', null, seasonPill(it.season)),
+        h('td', null, sizeChips(it)),
+        h('td', { class: 'nowrap' }, h('span', { class: 'qty' }, Fmt.num(it.totalQty)), ' ', h('span', { class: 'muted' }, it.unit)),
+        h('td', { class: 'nowrap muted' }, it.createdAt ? Fmt.date(it.createdAt) : '—'),
+        h('td', null, it.status !== 'ACTIVE' ? h('span', { class: 'badge off' }, 'مؤرشف') : stockSummary(it)),
+        h('td', null, rowActions(it)));
+      tr.style.animationDelay = Math.min(i, 20) * 25 + 'ms';
+      tr.addEventListener('click', function () { details(it); });
+      tbody.appendChild(tr);
+    });
+    clear(body).appendChild(h('table', { class: 'tbl' },
+      h('thead', null, h('tr', null, h('th', null, 'الصنف'), h('th', null, 'الفئة'), h('th', null, 'الموسم'), h('th', null, 'المقاسات'),
+        h('th', null, 'إجمالي الرصيد'), h('th', null, 'تاريخ الإضافة'), h('th', null, 'حالة المخزون'), h('th', { style: 'text-align:left' }, canManage || App.can('in.add') ? 'الإجراءات' : ''))),
+      tbody));
+  }
+  function countSizes(n) { return n === 1 ? 'مقاس واحد' : n === 2 ? 'مقاسين' : n <= 10 ? n + ' مقاسات' : n + ' مقاسًا'; }
+  /**
+   * Plain-language stock status of an item, e.g. «نفد في مقاسين من 5», «منخفض في مقاس واحد»,
+   * «لم يُورَّد بعد». Hovering lists the sizes by name.
+   */
+  function stockSummary(it) {
+    var act = it.sizes.filter(function (z) { return z.skuStatus === 'ACTIVE'; });
+    var by = { OUT: [], LOW: [], NEW: [], OK: [] };
+    act.forEach(function (z) { (by[z.status] || by.OK).push(z.label); });
+    var n = act.length, box = h('div', { class: 'stock-sum' });
+    function badge(cls, text) { box.appendChild(h('span', { class: 'badge ' + cls }, text)); }
+    if (it.noSize || n === 1) { box.appendChild(stockBadge(act.length ? act[0].status : 'NEW')); return box; }
+    if (!n || by.NEW.length === n) { badge('off', 'لم يُورَّد بعد'); return box; }
+    if (by.OUT.length) badge('bad', by.OUT.length === n ? 'نفد بالكامل' : 'نفد في ' + countSizes(by.OUT.length) + ' من ' + n);
+    if (by.LOW.length) badge('warn', 'منخفض في ' + countSizes(by.LOW.length));
+    if (!by.OUT.length && !by.LOW.length) badge('ok', 'متوفر');
+    if (by.NEW.length) badge('off', 'لم يُورَّد ' + countSizes(by.NEW.length));
+    var tip = [['نفد', by.OUT], ['منخفض', by.LOW], ['لم يُورَّد', by.NEW]]
+      .filter(function (x) { return x[1].length; }).map(function (x) { return x[0] + ': ' + x[1].join('، '); }).join(' — ');
+    if (tip) box.title = tip;
+    return box;
+  }
+  function sizeChips(it) {
+    if (it.noSize) return h('span', { class: 'muted' }, 'بدون مقاس');
+    var act = it.sizes.filter(function (z) { return z.skuStatus === 'ACTIVE'; });
+    var box = h('div', { class: 'chips' });
+    act.slice(0, 7).forEach(function (z) {
+      box.appendChild(h('span', { class: 'chip-size' + (z.status === 'OUT' ? ' out' : z.status === 'LOW' ? ' low' : ''), title: z.label + ': ' + Fmt.num(z.qty) }, z.label));
+    });
+    if (act.length > 7) box.appendChild(h('span', { class: 'chip-size' }, '+' + (act.length - 7)));
+    return box;
+  }
+  function rowActions(it) {
+    var box = h('div', { class: 'row-actions' });
+    if (it.status === 'ACTIVE' && App.can('in.add')) {
+      box.appendChild(iconBtn('truckIn', 'إضافة كمية', function () { addQuantity(it.itemId, function () { App.cache.itemsPage = null; load(); }); }, 'success'));
+    }
+    if (!canManage) return box;
+    if (it.status === 'ACTIVE') {
+      box.appendChild(iconBtn('edit', 'تعديل', function () { itemForm(it); }));
+      if (!it.noSize) box.appendChild(iconBtn('layers', 'المقاسات والحد الأدنى', function () { sizesModal(it); }));
+      box.appendChild(iconBtn('trash', 'حذف', function () { deleteItem(it); }, 'danger'));
+    } else {
+      box.appendChild(iconBtn('reset', 'إعادة التفعيل', function () { setStatus(it, true); }, 'success'));
+    }
+    return box;
+  }
+
+  /* ---------- details drawer */
+  function details(it) {
+    var tbody = h('tbody');
+    it.sizes.filter(function (z) { return z.skuStatus === 'ACTIVE'; }).forEach(function (z) {
+      tbody.appendChild(h('tr', null, h('td', null, h('b', null, it.noSize ? '—' : z.label)),
+        h('td', null, h('span', { class: 'qty ' + (z.status === 'OUT' ? 'out' : z.status === 'LOW' ? 'low' : '') }, Fmt.num(z.qty))),
+        h('td', { class: 'muted' }, Fmt.num(z.min)), h('td', null, stockBadge(z.status))));
+    });
+    var body = h('div', null,
+      h('div', { class: 'meta-grid' },
+        h('div', null, h('span', null, 'الوحدة'), h('b', null, it.unit)),
+        h('div', null, h('span', null, 'مجموعة المقاسات'), h('b', null, it.group)),
+        h('div', null, h('span', null, 'إجمالي الرصيد'), h('b', null, Fmt.num(it.totalQty) + ' ' + it.unit)),
+        h('div', null, h('span', null, 'الحد الأدنى'), h('b', null, Fmt.num(it.minStock)))),
+      it.aliases ? h('p', null, h('span', { class: 'muted' }, 'الأسماء البديلة: '), it.aliases) : null,
+      it.notes ? h('p', null, h('span', { class: 'muted' }, 'ملاحظات: '), it.notes) : null,
+      it.hasHistory ? h('div', { class: 'alert info' }, icon('lock'), h('div', null, 'الصنف مرتبط بحركات مخزنية؛ الفئة والوحدة ومجموعة المقاسات مقفلة.')) : null,
+      h('div', { class: 'table-wrap', style: 'border:1px solid var(--border);border-radius:14px' },
+        h('table', { class: 'tbl' }, h('thead', null, h('tr', null, h('th', null, 'المقاس'), h('th', null, 'الرصيد'), h('th', null, 'الحد الأدنى'), h('th', null, 'الحالة'))), tbody)));
+    var close;
+    var canIn = App.can('in.add') && it.status === 'ACTIVE';
+    var actions = (canManage || canIn || canSeeHistory()) ? [
+      canIn ? h('button', { class: 'btn btn-primary', type: 'button', onClick: function () {
+        close(); addQuantity(it.itemId, function () { App.cache.itemsPage = null; load(); });
+      } }, icon('truckIn'), 'إضافة كمية') : null,
+      canSeeHistory() ? h('button', { class: 'btn', type: 'button', onClick: function () { close(); openItemHistory(it.itemId); } },
+        icon('clock'), 'حركات الصنف') : null,
+      canManage && it.status === 'ACTIVE' ? h('button', { class: 'btn', type: 'button', onClick: function () { close(); itemForm(it); } }, icon('edit'), 'تعديل') : null,
+      canManage && it.status === 'ACTIVE' && !it.noSize ? h('button', { class: 'btn', type: 'button', onClick: function () { close(); sizesModal(it); } }, icon('layers'), 'المقاسات') : null
+    ] : null;
+    close = openDrawer(it.name, h('span', null, categoryPill(it.category), ' ', seasonPill(it.season)), body, actions);
+  }
+
+  /* ---------- create / edit */
+  function itemForm(it) {
+    var isNew = !it;
+    var ref = data.ref;
+    var locked = !isNew && it.hasHistory && App.state.user.role !== 'ADMIN';
+    var err = h('div');
+    var name = inputControl('if-name', null, { maxlength: '100', value: isNew ? '' : it.name, placeholder: 'مثال: صدرية نسائي' });
+    var suggest = h('div');
+    var cat = isNew ? 'F' : it.category;
+    var seg = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'الفئة' });
+    [['M', 'ذكور'], ['F', 'إناث']].forEach(function (c) {
+      var b = h('button', { type: 'button', class: cat === c[0] ? 'on' : '', disabled: locked, role: 'radio', 'aria-checked': String(cat === c[0]) }, c[1]);
+      b.addEventListener('click', function () {
+        cat = c[0];
+        Array.prototype.forEach.call(seg.children, function (x) { x.classList.toggle('on', x === b); x.setAttribute('aria-checked', String(x === b)); });
+        showSimilar();
+      });
+      seg.appendChild(b);
+    });
+    var unit = selectEl('if-unit', [{ value: '', label: 'اختر الوحدة' }].concat(ref.units.filter(function (u) { return u.status === 'ACTIVE' || (it && u.unitId === it.unitId); })
+      .map(function (u) { return { value: u.unitId, label: u.name }; })), isNew ? '' : it.unitId, { disabled: locked });
+    var groups = ref.groups.filter(function (g) { return g.status === 'ACTIVE' || (it && g.groupId === it.groupId); });
+    var group = selectEl('if-group', [{ value: '', label: 'اختر مجموعة المقاسات' }].concat(groups.map(function (g) { return { value: g.groupId, label: g.name }; })),
+      isNew ? '' : it.groupId, { disabled: locked || (!isNew && it.hasHistory) });
+    var season = selectEl('if-season', ref.seasons.filter(function (s) { return s.status === 'ACTIVE'; }).map(function (s) { return { value: s.seasonId, label: s.name }; }),
+      isNew ? (ref.seasons.filter(function (s) { return s.name === 'غير محدد'; })[0] || {}).seasonId : it.seasonId);
+    var min = inputControl('if-min', null, { type: 'number', min: '0', step: '1', value: isNew ? '0' : String(it.minStock), dir: 'ltr' });
+    var aliases = inputControl('if-aliases', null, { maxlength: '300', value: isNew ? '' : it.aliases, placeholder: 'افصل بينها بفاصلة، مثال: شبشب، نعال' });
+    var notes = h('textarea', { id: 'if-notes', class: 'input', maxlength: '500' }, isNew ? '' : it.notes);
+    var sizesBox = h('div');
+    var qtyBox = h('div');
+    var picked = {};
+    var qtyInputs = {}, qtyVals = {};
+    var canIn = isNew && App.can('in.add');
+
+    /** «الكمية الواردة الآن»: optional first quantities -> a real IN transaction (decision C). */
+    function drawQty() {
+      Object.keys(qtyInputs).forEach(function (k) { qtyVals[k] = qtyInputs[k].value; });
+      clear(qtyBox); qtyInputs = {};
+      if (!canIn) return;
+      var g = groups.filter(function (x) { return x.groupId === group.value; })[0];
+      if (!g) return;
+      var cells = g.isSystem ? [{ sizeId: '', label: 'الكمية' }]
+        : g.sizes.filter(function (z) { return z.status === 'ACTIVE' && picked[z.sizeId]; }).map(function (z) { return { sizeId: z.sizeId, label: z.label }; });
+      if (!cells.length) return;
+      var grid = h('div', { class: 'qty-grid' });
+      cells.forEach(function (c) {
+        var inp = h('input', { class: 'input', type: 'text', inputmode: 'numeric', dir: 'ltr', autocomplete: 'off', value: qtyVals[c.sizeId] || '',
+                               'aria-label': 'الكمية الواردة' + (c.sizeId ? ' مقاس ' + c.label : '') });
+        inp.addEventListener('input', function () { inp.classList.remove('invalid'); });
+        qtyInputs[c.sizeId] = inp;
+        grid.appendChild(h('div', { class: 'qty-cell' }, h('label', null, c.label), inp));
+      });
+      qtyBox.appendChild(field('الكمية الواردة الآن (اختياري)', grid,
+        { hint: 'إن وصلت كمية مع الصنف تُسجَّل لها عملية توريد تلقائيًا بتاريخ اليوم وباسمك. اتركها فارغة إن لم يصل شيء بعد.' }));
+    }
+
+    function drawSizes() {
+      drawSizesInner();
+      drawQty();
+    }
+    function drawSizesInner() {
+      clear(sizesBox);
+      if (!isNew) return;
+      var g = groups.filter(function (x) { return x.groupId === group.value; })[0];
+      if (!g || g.isSystem) { if (g) sizesBox.appendChild(h('div', { class: 'hint' }, 'صنف بدون مقاسات: له رصيد واحد.')); return; }
+      var act = g.sizes.filter(function (z) { return z.status === 'ACTIVE'; });
+      picked = {};
+      act.forEach(function (z) { picked[z.sizeId] = true; });
+      var pick = h('div', { class: 'size-pick' });
+      act.forEach(function (z) {
+        var cb = h('input', { type: 'checkbox', checked: true });
+        var lab = h('label', { class: 'on' }, cb, z.label);
+        cb.addEventListener('change', function () { picked[z.sizeId] = cb.checked; lab.classList.toggle('on', cb.checked); drawQty(); });
+        pick.appendChild(lab);
+      });
+      sizesBox.appendChild(field('المقاسات المتاحة لهذا الصنف', pick, { hint: 'كل مقاسات المجموعة مختارة؛ أزل ما لا ينطبق على هذا الصنف.' }));
+    }
+    group.addEventListener('change', drawSizes);
+
+    function showSimilar() {
+      clear(suggest);
+      var v = name.input.value.trim();
+      if (Norm.key(v).length < 2) return;
+      var hits = data.items.filter(function (x) { return (!it || x.itemId !== it.itemId); })
+        .map(function (x) {
+          var rel = Norm.relation(v, x.name);
+          Norm.split(x.aliases).forEach(function (a) { var r = Norm.relation(v, a); if (r === 'same' || (!rel && r)) rel = r; });
+          return { x: x, rel: rel };
+        }).filter(function (r) { return r.rel; }).slice(0, 6);
+      if (!hits.length) return;
+      suggest.appendChild(h('div', { class: 'suggest' }, h('div', { class: 'hd' }, 'أصناف مشابهة موجودة — تأكد قبل الإضافة:'),
+        hits.map(function (r) {
+          return h('div', { class: 'it' }, h('span', null, r.x.name, ' ', categoryPill(r.x.category)),
+            h('span', { class: 'muted' }, r.x.status !== 'ACTIVE' ? 'مؤرشف' : r.rel === 'same' && r.x.category === cat ? 'مطابق' : 'مشابه'));
+        })));
+    }
+    name.input.addEventListener('input', showSimilar);
+
+    var idem = uuid();
+    /** Initial quantities: [{sizeId, qty}] (empty boxes skipped), or null when a box is invalid. */
+    function initialQty() {
+      var out = [], bad = false;
+      Object.keys(qtyInputs).forEach(function (k) {
+        var v = westernDigits(qtyInputs[k].value).trim();
+        if (!v) return;
+        if (!/^\d{1,8}$/.test(v) || Number(v) < 1) { bad = true; qtyInputs[k].classList.add('invalid'); return; }
+        out.push({ sizeId: k, qty: Number(v) });
+      });
+      return bad ? null : out;
+    }
+    function payload(confirmSimilar, confirmLarge) {
+      var p = { name: name.input.value, seasonId: season.value, minStock: min.input.value, aliases: aliases.input.value, notes: notes.value,
+                confirmSimilar: !!confirmSimilar, confirmLarge: !!confirmLarge };
+      if (isNew) {
+        p.category = cat; p.unitId = unit.value; p.groupId = group.value;
+        var g = groups.filter(function (x) { return x.groupId === group.value; })[0];
+        if (g && !g.isSystem) p.sizeIds = Object.keys(picked).filter(function (k) { return picked[k]; });
+        var iq = initialQty();
+        if (iq && iq.length) p.initialQty = iq;
+      } else {
+        p.itemId = it.itemId; p.version = it.version;
+        if (!locked) { p.category = cat; p.unitId = unit.value; }
+      }
+      return p;
+    }
+    function submit(confirmSimilar, confirmLarge) {
+      clear(err);
+      if (isNew && (!unit.value || !group.value)) {
+        showError(err, { message: !unit.value ? 'يرجى اختيار وحدة القياس.' : 'يرجى اختيار مجموعة المقاسات.' });
+        return Promise.reject();
+      }
+      if (isNew && initialQty() === null) {
+        showError(err, { message: 'الكمية الواردة يجب أن تكون عددًا صحيحًا أكبر من صفر (الخانات المظللة بالأحمر).' });
+        return Promise.reject();
+      }
+      return Api.call(isNew ? 'items.create' : 'items.update', payload(confirmSimilar, confirmLarge), { write: true, idem: idem })
+        .then(function (r) {
+          toast(r && r.txnNo ? 'تمت إضافة الصنف وتسجيل توريد رقم ' + r.txnNo + '.' : isNew ? 'تمت إضافة الصنف.' : 'تم حفظ التعديلات.', 'success', 6000);
+          App.cache.itemsPage = null; App.cache.stockPage = null; App.cache.inPage = null; load();
+        })
+        .catch(function (e) {
+          if (e.code === 'ERR-ITM-SIMILAR') {
+            return confirmDialog({ title: 'أسماء مشابهة', message: e.message, ok: 'نعم، صنف مختلف', icon: 'alert' })
+              .then(function (ok) { return ok ? submit(true, confirmLarge) : Promise.reject(e); });
+          }
+          if (e.code === 'ERR-TXN-LARGE') {
+            return confirmDialog({ title: 'كميات أكبر من المعتاد', message: e.message, ok: 'نعم، الكميات صحيحة', icon: 'alert' })
+              .then(function (ok) { return ok ? submit(confirmSimilar, true) : Promise.reject(e); });
+          }
+          showError(err, e);
+          if (e.details && e.details.lines) {
+            e.details.lines.forEach(function (d) { var q = qtyInputs[d.sizeId || '']; if (q) q.classList.add('invalid'); });
+            var msgs = e.details.lines.filter(function (d) { return d.message; });
+            if (msgs.length) err.appendChild(h('ul', { class: 'txn-errors alert error' }, msgs.map(function (d) { return h('li', null, d.message); })));
+          }
+          if (e.code === 'ERR-ITM-ARCHIVED' && e.details && e.details.itemId) {
+            err.appendChild(h('button', { class: 'btn btn-sm', type: 'button', onClick: function () {
+              var arch = data.items.filter(function (x) { return x.itemId === e.details.itemId; })[0];
+              if (arch) setStatus(arch, true);
+            } }, icon('reset'), 'إعادة تفعيل الصنف المؤرشف'));
+          }
+          return Promise.reject(e);
+        });
+    }
+
+    openModal({
+      title: isNew ? 'إضافة صنف جديد' : 'تعديل الصنف', icon: isNew ? 'plus' : 'edit', wide: true,
+      body: h('div', null, err,
+        field('اسم الصنف', name, { required: true, extra: suggest }),
+        h('div', { class: 'grid-2' },
+          field('الفئة', seg, { required: true }),
+          field('الموسم', season)),
+        h('div', { class: 'grid-2' },
+          field('وحدة القياس', unit, { required: true, hint: locked ? null : 'الوحدة تُقفل بعد أول حركة على الصنف.' }),
+          field('مجموعة المقاسات', group, { required: true })),
+        !isNew && it.hasHistory ? h('div', { class: 'locked-note', style: 'margin:-8px 0 14px' }, icon('lock'),
+          App.state.user.role === 'ADMIN' ? 'الصنف مرتبط بحركات؛ تعديل الحقول المقفلة متاح للمدير فقط بعد إلغاء جميع الحركات.'
+                                          : 'الفئة والوحدة ومجموعة المقاسات مقفلة لأن الصنف مرتبط بحركات.') : null,
+        sizesBox,
+        qtyBox,
+        h('div', { class: 'grid-2' },
+          field('الحد الأدنى للمخزون', min, { hint: 'يُطبَّق على كل مقاس؛ صفر يعني بلا تنبيه «منخفض».' }),
+          field('الأسماء البديلة', aliases, { hint: 'تُستخدم في البحث ومنع التكرار.' })),
+        field('ملاحظات', notes)),
+      actions: [{ label: isNew ? 'إضافة الصنف' : 'حفظ', kind: 'primary', icon: 'check', onClick: function () { return submit(false); } }, { label: 'إلغاء' }]
+    });
+    drawSizes();
+  }
+
+  /* ---------- sizes & per-size minimum */
+  function sizesModal(it) { openSizesModal(it, data.ref, load); }
+
+  /** Smart delete: permanent if the item never had a movement, otherwise archived (needs zero stock). */
+  function deleteItem(it) {
+    confirmDialog({
+      title: 'حذف الصنف', danger: true, icon: 'trash', ok: 'حذف',
+      message: 'إذا لم تُسجَّل على «' + it.name + '» أي عملية فسيُحذف نهائيًا مع مقاساته. ' +
+               'أما إذا سُجّلت عليه أي عملية، حتى لو أُلغيت، فسيُؤرشف (يُخفى) حفاظًا على السجل، ويشترط ذلك أن يكون رصيده صفرًا.'
+    }).then(function (ok) {
+      if (!ok) return;
+      Api.call('items.delete', { itemId: it.itemId, version: it.version }, { write: true })
+        .then(function (r) {
+          toast(r.mode === 'DELETED' ? 'تم حذف الصنف نهائيًا.'
+            : 'الصنف عليه عمليات (فعّالة أو ملغاة) تبقى في السجل، لذلك أُرشف بدل الحذف. لتصحيح بياناته: أعد تفعيله ثم عدّله.',
+            r.mode === 'DELETED' ? 'success' : '', 9000);
+          App.cache.itemsPage = null; App.cache.stockPage = null; load();
+        })
+        .catch(function (e) { toast(e.message, 'error', 6000); });
+    });
+  }
+
+  function setStatus(it, activate) {
+    confirmDialog({
+      title: activate ? 'إعادة تفعيل الصنف' : 'أرشفة الصنف', danger: !activate, icon: activate ? 'reset' : 'box', ok: activate ? 'إعادة التفعيل' : 'أرشفة',
+      message: activate ? 'سيعود «' + it.name + '» للظهور في الشاشات وحركات التوريد والصرف.'
+                        : 'سيُخفى «' + it.name + '» من الشاشات وحركات التوريد والصرف، ويبقى تاريخه محفوظًا. لا تتم الأرشفة إلا إذا كان رصيد جميع مقاساته صفرًا.'
+    }).then(function (ok) {
+      if (!ok) return;
+      Api.call(activate ? 'items.reactivate' : 'items.archive', { itemId: it.itemId }, { write: true })
+        .then(function () { toast(activate ? 'تمت إعادة تفعيل الصنف.' : 'تمت أرشفة الصنف.', 'success'); App.cache.itemsPage = null; load(); })
+        .catch(function (e) { toast(e.message, 'error', 6000); });
+    });
+  }
+
+  search.input.addEventListener('input', function () { if (data) render(); });
+  [fCat, fSeason, fStatus].forEach(function (f) { f.addEventListener('change', function () { if (data) render(); }); });
+  load();
+};
+
+/* ==================================================================== SIZES */
+App.views.sizes = function (el) {
+  var canManage = App.can('items.manage');
+  var isAdmin = App.state.user.role === 'ADMIN';
+  var data = null;
+  var host = h('div', null, h('div', { class: 'card' }, skeletonRows(4)));
+  clear(el).appendChild(h('div', { class: 'page' }, host));
+
+  function load() {
+    if (App.cache.itemsPage) { data = App.cache.itemsPage; render(); }
+    return Api.call('items.page').then(function (d) { data = d; App.cache.itemsPage = d; render(); })
+      .catch(function (e) { clear(host).appendChild(h('div', { class: 'card card-body' }, errorBox(e))); });
+  }
+  function refresh(msg) { if (msg) toast(msg, 'success'); App.cache.itemsPage = null; load(); }
+  function write(action, payload, msg) {
+    return Api.call(action, payload, { write: true }).then(function () { refresh(msg); }).catch(function (e) { toast(e.message, 'error', 6000); return Promise.reject(e); });
+  }
+  function countItems(n) { return n === 1 ? 'صنف واحد' : n === 2 ? 'صنفين' : n <= 10 ? n + ' أصناف' : n + ' صنفًا'; }
+  /** Smart delete: permanent when never used, archived when history refers to it, refused while in use. */
+  function smartDelete(o) {
+    return confirmDialog({ title: o.title, danger: true, icon: 'trash', ok: 'حذف', message: o.message }).then(function (ok) {
+      if (!ok) return;
+      return Api.call(o.action, o.payload, { write: true })
+        .then(function (r) {
+          toast(r.mode === 'DELETED' ? o.deleted(r) : o.archived, r.mode === 'DELETED' ? 'success' : '', 7000);
+          App.cache.itemsPage = null; App.cache.stockPage = null; load();
+        })
+        .catch(function (e) { toast(e.message, 'error', 7000); });
+    });
+  }
+
+  function render() {
+    clear(host);
+    host.appendChild(h('div', { class: 'card-head', style: 'padding:0 0 16px' },
+      h('div', null, h('h3', null, 'مجموعات المقاسات'), h('p', null, 'المقاسات مرتّبة داخل مجموعات؛ كل صنف يرتبط بمجموعة واحدة')),
+      canManage ? h('button', { class: 'btn btn-primary', type: 'button', onClick: groupForm }, icon('plus'), 'مجموعة جديدة') : null));
+    var list = h('div');
+    data.ref.groups.forEach(function (g) { list.appendChild(groupCard(g)); });
+    host.appendChild(stagger(list));
+    if (isAdmin) host.appendChild(listsCard());
+  }
+
+  function groupCard(g) {
+    var card = h('div', { class: 'card group-card' + (g.status !== 'ACTIVE' ? ' archived' : '') });
+    var used = data.items.filter(function (it) { return it.groupId === g.groupId && it.status === 'ACTIVE'; }).length;
+    card.appendChild(h('div', { class: 'card-head' },
+      h('div', null, h('h3', null, g.name, g.isSystem ? h('span', { class: 'badge teal plain', style: 'margin-inline-start:8px' }, 'من النظام') : null,
+        g.status !== 'ACTIVE' ? h('span', { class: 'badge off', style: 'margin-inline-start:8px' }, 'مؤرشفة') : null),
+        h('p', null, used + ' صنف يستخدم هذه المجموعة')),
+      canManage && !g.isSystem ? h('div', { class: 'row-actions' },
+        g.status === 'ACTIVE' ? iconBtn('plus', 'إضافة مقاس', function () { sizeForm(g, null); }) : null,
+        iconBtn('edit', 'إعادة التسمية', function () { groupForm(g); }),
+        g.status === 'ACTIVE' ? iconBtn('trash', 'حذف المجموعة', function () {
+          smartDelete({ title: 'حذف المجموعة', action: 'sizes.deleteGroup', payload: { groupId: g.groupId, version: g.version },
+            message: 'إذا لم تُستخدم «' + g.name + '» في أي صنف فستُحذف نهائيًا مع مقاساتها. وإذا كانت مستخدمة في أصناف مؤرشفة فقط فستُؤرشف (تُخفى) حفاظًا على السجل. ولا يمكن حذفها ما دامت مستخدمة في أصناف نشطة.',
+            deleted: function () { return 'تم حذف المجموعة نهائيًا.'; },
+            archived: 'المجموعة مرتبطة بأصناف مؤرشفة، لذلك تمت أرشفتها بدلًا من حذفها. يمكن إعادة تفعيلها في أي وقت.' });
+        }, 'danger') : iconBtn('reset', 'إعادة التفعيل', function () { write('sizes.updateGroup', { groupId: g.groupId, status: 'ACTIVE', version: g.version }, 'تمت إعادة التفعيل.'); }, 'success'))
+        : null));
+    if (g.isSystem) { card.appendChild(h('div', { class: 'size-row muted' }, 'الأصناف في هذه المجموعة لها رصيد واحد بلا مقاسات.')); return card; }
+    var sizes = g.sizes;
+    if (!sizes.length) card.appendChild(h('div', { class: 'size-row muted' }, 'لا توجد مقاسات بعد.'));
+    sizes.forEach(function (z, i) {
+      card.appendChild(h('div', { class: 'size-row' + (z.status !== 'ACTIVE' ? ' archived' : '') },
+        h('span', { class: 'chip-size' + (z.status !== 'ACTIVE' ? ' off' : '') }, z.label),
+        h('span', { class: 'als' }, z.aliases ? 'أسماء بديلة: ' + z.aliases : ''),
+        canManage ? h('div', { class: 'row-actions' },
+          i > 0 ? iconBtn('chevronDown', 'تحريك لأعلى', function () { move(g, i, -1); }) : null,
+          z.status === 'ACTIVE' ? iconBtn('edit', 'تعديل', function () { sizeForm(g, z); }) : null,
+          z.status === 'ACTIVE' ? iconBtn('trash', 'حذف', function () {
+            var n = data.items.filter(function (it) { return it.sizes.some(function (s) { return s.sizeId === z.sizeId; }); }).length;
+            smartDelete({ title: 'حذف المقاس', action: 'sizes.delete', payload: { sizeId: z.sizeId, version: z.version },
+              message: 'إذا لم تُسجَّل على المقاس «' + z.label + '» أي عملية فسيُحذف نهائيًا' + (n ? ' ويُزال من ' + countItems(n) : '') + '. ' +
+                       'أما إذا سُجّلت عليه أي عملية، حتى لو أُلغيت، فسيُؤرشف (يُوقف) حفاظًا على السجل. ولا يمكن حذفه إذا كان عليه رصيد.',
+              deleted: function (r) { return 'تم حذف المقاس نهائيًا' + (r.removedFrom ? ' وإزالته من ' + countItems(r.removedFrom) : '') + '.'; },
+              archived: 'المقاس عليه عمليات (فعّالة أو ملغاة) تبقى في السجل، لذلك أُرشف بدل الحذف. يمكن إعادة تفعيله في أي وقت.' });
+          }, 'danger') : iconBtn('reset', 'إعادة التفعيل', function () { write('sizes.update', { sizeId: z.sizeId, status: 'ACTIVE', version: z.version }, 'تمت إعادة التفعيل.'); }, 'success'))
+          : null));
+    });
+    var upBtns = card.querySelectorAll('[data-tip="تحريك لأعلى"] svg');
+    Array.prototype.forEach.call(upBtns, function (s) { s.style.transform = 'rotate(180deg)'; });
+    return card;
+  }
+
+  function move(g, i, dir) {
+    var ids = g.sizes.map(function (z) { return z.sizeId; });
+    var j = i + dir;
+    var t = ids[i]; ids[i] = ids[j]; ids[j] = t;
+    write('sizes.reorder', { groupId: g.groupId, sizeIds: ids }, 'تم تحديث الترتيب.');
+  }
+
+  function groupForm(g) {
+    g = g && g.groupId ? g : null;
+    var err = h('div');
+    var name = inputControl('gf-name', null, { maxlength: '100', value: g ? g.name : '', placeholder: 'مثال: مقاسات أحذية أطفال' });
+    var idem = uuid();
+    openModal({ title: g ? 'إعادة تسمية المجموعة' : 'مجموعة مقاسات جديدة', icon: 'layers', body: h('div', null, err, field('اسم المجموعة', name, { required: true })),
+      actions: [{ label: 'حفظ', kind: 'primary', icon: 'check', onClick: function () {
+        clear(err);
+        return Api.call(g ? 'sizes.updateGroup' : 'sizes.createGroup', g ? { groupId: g.groupId, name: name.input.value, version: g.version } : { name: name.input.value },
+          { write: true, idem: idem }).then(function () { refresh('تم الحفظ.'); }).catch(function (e) { showError(err, e); return Promise.reject(e); });
+      } }, { label: 'إلغاء' }] });
+  }
+
+  function sizeForm(g, z) {
+    var err = h('div');
+    var label = inputControl('sf-label', null, { maxlength: '30', value: z ? z.label : '', placeholder: 'مثال: 7XL أو 17-18', dir: 'ltr' });
+    var aliases = inputControl('sf-aliases', null, { maxlength: '200', value: z ? z.aliases : '', placeholder: 'مثال: XXXXXXXL' });
+    var picks = {};
+    var itemsBox = null;
+    if (!z) {
+      var its = data.items.filter(function (it) { return it.groupId === g.groupId && it.status === 'ACTIVE'; });
+      if (its.length) {
+        var pick = h('div', { class: 'size-pick' });
+        its.forEach(function (it) {
+          var cb = h('input', { type: 'checkbox' });
+          var lab = h('label', null, cb, it.name);
+          cb.addEventListener('change', function () { picks[it.itemId] = cb.checked; lab.classList.toggle('on', cb.checked); });
+          pick.appendChild(lab);
+        });
+        itemsBox = field('تفعيل المقاس لهذه الأصناف الآن (اختياري)', pick, { hint: 'يمكن تفعيله لأي صنف لاحقًا من «المقاسات» في شاشة الأصناف.' });
+      }
+    }
+    var idem = uuid();
+    openModal({ title: z ? 'تعديل المقاس' : 'مقاس جديد في «' + g.name + '»', icon: 'layers',
+      body: h('div', null, err, field('المقاس', label, { required: true }), field('الأسماء البديلة', aliases, { hint: 'تمنع تكرار المقاس بكتابة مختلفة، مثل XXL للمقاس 2XL.' }), itemsBox),
+      actions: [{ label: 'حفظ', kind: 'primary', icon: 'check', onClick: function () {
+        clear(err);
+        var p = z ? { sizeId: z.sizeId, label: label.input.value, aliases: aliases.input.value, version: z.version }
+                  : { groupId: g.groupId, label: label.input.value, aliases: aliases.input.value, itemIds: Object.keys(picks).filter(function (k) { return picks[k]; }) };
+        return Api.call(z ? 'sizes.update' : 'sizes.create', p, { write: true, idem: idem })
+          .then(function () { refresh(z ? 'تم حفظ المقاس.' : 'تمت إضافة المقاس.'); }).catch(function (e) { showError(err, e); return Promise.reject(e); });
+      } }, { label: 'إلغاء' }] });
+  }
+
+  function listsCard() {
+    var card = h('div', { class: 'card group-card' }, h('div', { class: 'card-head' },
+      h('div', null, h('h3', null, 'الوحدات والمواسم'), h('p', null, 'تُدار من قِبل مدير النظام'))));
+    [['unit', 'الوحدات', data.ref.units, 'unitId'], ['season', 'المواسم', data.ref.seasons, 'seasonId']].forEach(function (L) {
+      var row = h('div', { class: 'size-row' }, h('span', { class: 'lab' }, L[1]),
+        h('div', { class: 'chips', style: 'flex:1' }, L[2].map(function (v) {
+          var chip = h('button', { type: 'button', class: 'chip-size' + (v.status !== 'ACTIVE' ? ' off' : ''), style: 'cursor:pointer', title: 'تعديل' }, v.name);
+          chip.addEventListener('click', function () { listForm(L[0], v, L[3]); });
+          return chip;
+        })),
+        iconBtn('plus', 'إضافة', function () { listForm(L[0], null, L[3]); }));
+      card.appendChild(row);
+    });
+    return card;
+  }
+
+  function listForm(kind, v, idField) {
+    var err = h('div');
+    var name = inputControl('lf-name', null, { maxlength: '50', value: v ? v.name : '' });
+    var idem = uuid();
+    var actions = [{ label: 'حفظ', kind: 'primary', icon: 'check', onClick: function () {
+      clear(err);
+      return Api.call('lists.save', v ? { kind: kind, id: v[idField], name: name.input.value, version: v.version } : { kind: kind, name: name.input.value }, { write: true, idem: idem })
+        .then(function () { refresh('تم الحفظ.'); }).catch(function (e) { showError(err, e); return Promise.reject(e); });
+    } }];
+    if (v && v.status === 'ACTIVE') actions.push({ label: 'حذف', kind: 'danger', onClick: function () {
+      clear(err);
+      return Api.call('lists.delete', { kind: kind, id: v[idField], version: v.version }, { write: true })
+        .then(function (r) {
+          toast(r.mode === 'DELETED' ? 'تم حذف «' + v.name + '» نهائيًا.'
+            : '«' + v.name + '» مرتبطة بأصناف مؤرشفة أو بحركات، لذلك تمت أرشفتها بدلًا من حذفها. يمكن إعادة تفعيلها في أي وقت.',
+            r.mode === 'DELETED' ? 'success' : '', 7000);
+          App.cache.itemsPage = null; load();
+        })
+        .catch(function (e) { showError(err, e); return Promise.reject(e); });
+    } });
+    if (v && v.status !== 'ACTIVE') actions.push({ label: 'إعادة التفعيل', onClick: function () {
+      clear(err);
+      return Api.call('lists.save', { kind: kind, id: v[idField], status: 'ACTIVE', version: v.version }, { write: true })
+        .then(function () { refresh('تمت إعادة التفعيل.'); }).catch(function (e) { showError(err, e); return Promise.reject(e); });
+    } });
+    actions.push({ label: 'إلغاء' });
+    openModal({ title: (v ? 'تعديل ' : 'إضافة ') + (kind === 'unit' ? 'وحدة' : 'موسم'), icon: 'sliders', body: h('div', null, err, field('الاسم', name, { required: true })), actions: actions });
+  }
+
+  load();
+};
+
+/* ==================================================================== STOCK */
+App.views.stock = function (el) {
+  var data = null, page = 0, PAGE = 50, statusFilter = '';
+  var canIn = App.can('in.add');
+  var search = inputControl('st-search', 'search', { type: 'search', placeholder: 'ابحث باسم الصنف أو المقاس…' });
+  var fCat = selectEl('st-cat', [{ value: '', label: 'كل الفئات' }, { value: 'M', label: 'ذكور' }, { value: 'F', label: 'إناث' }], '', { class: 'select select-sm', style: 'width:auto' });
+  var fSeason = selectEl('st-season', [{ value: '', label: 'كل المواسم' }], '', { class: 'select select-sm', style: 'width:auto' });
+  // «من تاريخ»: received / issued are counted from this date until today ('' = since the start).
+  var fFrom = h('input', { id: 'st-from', class: 'input', type: 'date', dir: 'ltr', style: 'width:auto;min-height:42px',
+                           max: new Date().toISOString().slice(0, 10), 'aria-label': 'من تاريخ' });
+  var fromBox = h('label', { class: 'from-filter' }, h('span', { class: 'muted' }, 'من تاريخ'), fFrom);
+  var count = h('span', { class: 'count' });
+  var kpis = h('div', { class: 'kpis' });
+  var body = h('div', { class: 'table-wrap' }, skeletonRows(6));
+  var pager = h('div', { class: 'pager hidden' });
+  var printBtn = App.can('stock.print') ? h('button', { class: 'btn', type: 'button', onClick: printStock }, icon('chart'), 'طباعة') : null;
+  var fromCleared = false; // «من تاريخ» is applied on the server: clearing it needs a reload
+  var clearer = filterClearer([
+    { active: function () { return !!search.input.value.trim(); }, reset: function () { search.input.value = ''; } },
+    { active: function () { return !!fFrom.value; }, reset: function () { fFrom.value = ''; fromCleared = true; } },
+    { active: function () { return !!fCat.value; }, reset: function () { fCat.value = ''; } },
+    { active: function () { return !!fSeason.value; }, reset: function () { fSeason.value = ''; } },
+    { active: function () { return !!statusFilter; }, reset: function () { statusFilter = ''; } }
+  ], function () {
+    page = 0;
+    if (fromCleared) { fromCleared = false; load(); } else if (data) { setup(); render(); }
+  });
+  var checkBtn = App.state.user.role === 'ADMIN'
+    ? h('button', { class: 'btn', type: 'button', onClick: function () { busy(checkBtn, openIntegrityCheck); } }, icon('shield'), 'فحص سلامة الأرصدة') : null;
+
+  clear(el).appendChild(h('div', { class: 'page' }, kpis,
+    h('div', { class: 'card' },
+      h('div', { class: 'card-head' }, h('div', null, h('h3', null, 'المصروف والمتبقي'),
+        h('p', null, 'الوارد والمصروف من التاريخ المختار حتى اليوم (أو منذ بداية التشغيل)، والمتبقي هو الرصيد الحالي. ',
+          'عند اختيار «من تاريخ» يظهر «رصيد أول المدة»: رصيد أول المدة + الوارد − المصروف = المتبقي.')),
+        h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, checkBtn, printBtn)),
+      h('div', { class: 'toolbar' }, h('div', { class: 'grow' }, search), fromBox, fCat, fSeason, clearer.el, count),
+      body, pager)));
+
+  function load() {
+    var from = fFrom.value || '';
+    if (!from && App.cache.stockPage) { data = App.cache.stockPage; setup(); render(); }
+    return Api.call('stock.page', { from: from }).then(function (d) {
+      if ((fFrom.value || '') !== from) return; // a newer request is on its way
+      data = d; if (!from) App.cache.stockPage = d; setup(); render();
+    })
+      .catch(function (e) { if (!data) clear(body).appendChild(h('div', { class: 'card-body' }, errorBox(e))); else toast(e.message, 'error'); });
+  }
+  function setup() {
+    var cur = fSeason.value;
+    clear(fSeason).appendChild(h('option', { value: '' }, 'كل المواسم'));
+    data.ref.seasons.forEach(function (s) { fSeason.appendChild(h('option', { value: s.seasonId }, s.name)); });
+    fSeason.value = cur;
+    // The cards follow the category / season filters (not the search box nor the card filter itself).
+    var rows = data.rows.filter(function (r) {
+      return (!fCat.value || r.category === fCat.value) && (!fSeason.value || r.seasonId === fSeason.value);
+    });
+    var low = rows.filter(function (r) { return r.status === 'LOW'; });
+    var out = rows.filter(function (r) { return r.status === 'OUT'; });
+    var fresh = rows.filter(function (r) { return r.status === 'NEW'; }).length;
+    var items = {};
+    rows.forEach(function (r) { items[r.itemId] = true; });
+    var itemCount = Object.keys(items).length;
+
+    /** One line per unit, never summed across units. field: 'qty' | 'issued'. */
+    function perUnit(field, list) {
+      var by = {}, order = [];
+      (list || rows).forEach(function (r) {
+        if (!r.unit) return;
+        if (!(r.unit in by)) { by[r.unit] = 0; order.push(r.unit); }
+        by[r.unit] += Number(r[field]) || 0;
+      });
+      return order.map(function (u) { return { unit: u, qty: by[u] }; });
+    }
+    /** «تيشيرت: S، M · حجاب» — which items and sizes, first few only. */
+    function names(list) {
+      var byItem = {}, order = [];
+      list.forEach(function (r) {
+        if (!byItem[r.item]) { byItem[r.item] = []; order.push(r.item); }
+        if (r.size && r.size !== '—') byItem[r.item].push(r.size);
+      });
+      var shown = order.slice(0, 3).map(function (n) { return byItem[n].length ? n + ': ' + byItem[n].join('، ') : n; });
+      return shown.join(' · ') + (order.length > 3 ? ' · وأصناف أخرى' : '');
+    }
+    /**
+     * Client request (UAT): every card shows both sections (ذكور / إناث) at once. Hidden when
+     * a category is already chosen. fn(category) -> the text for that section.
+     */
+    function inCat(list, c) { return list.filter(function (r) { return r.category === c; }); }
+    function split(fn) {
+      if (fCat.value) return null;
+      return { node: h('div', { class: 'ksplit' }, ['M', 'F'].map(function (c) {
+        var t = fn(c);
+        // same blue / pink section badges as the table below; an empty section says so
+        return h('div', null, categoryPill(c), h('span', null, !t || t === '—' ? 'لا شيء' : t));
+      })) };
+    }
+    function itemsOf(list) { var s = {}; list.forEach(function (r) { s[r.itemId] = true; }); return Object.keys(s).length; }
+    function card(key, ic, tone, label, main, lines) {
+      var clickable = key === 'LOW' || key === 'OUT';
+      var b = h(clickable ? 'button' : 'div', { type: clickable ? 'button' : null, class: 'kpi' + (clickable ? '' : ' static') + (statusFilter === key ? ' active' : '') },
+        h('div', { class: 'ico ' + tone }, icon(ic)),
+        h('div', { class: 'kbody' }, h('div', { class: 'lbl' }, label),
+          main.map(function (m) { return h('div', { class: 'val' }, m); }),
+          lines.filter(Boolean).map(function (l) { return l.node || h('div', { class: 'ksub' + (l.cls ? ' ' + l.cls : '') }, l.text || l); })));
+      if (clickable) b.addEventListener('click', function () { statusFilter = statusFilter === key ? '' : key; page = 0; setup(); render(); });
+      return b;
+    }
+    var avail = perUnit('qty'), issued = perUnit('issued').filter(function (x) { return x.qty; });
+    clear(kpis).appendChild(stagger(h('div', { class: 'kpis', style: 'margin:0' },
+      card('', 'box', 'tone-teal', 'الأصناف', [countItemsWord(itemCount)],
+        [countSizesWord(rows.length), fresh ? 'منها ' + countSizesWord(fresh) + ' لم تُورَّد بعد' : null,
+         split(function (c) { var r = inCat(rows, c); return countItemsWord(itemsOf(r)) + (r.length ? ' (' + countSizesWord(r.length) + ')' : ''); })]),
+      card('', 'layers', 'tone-blue', 'المتوفر الآن', avail.length ? avail.map(function (x) { return Fmt.num(x.qty) + ' ' + x.unit; }) : ['0'],
+        [split(function (c) { return totalsText(perUnit('qty', inCat(rows, c))); }),
+         'المصروف ' + (data.from ? 'منذ ' + Fmt.date(data.from) : 'منذ بداية التشغيل') + ':',
+         { text: issued.length ? totalsText(issued) : 'لا شيء', cls: 'strong' },
+         issued.length ? split(function (c) { return totalsText(perUnit('issued', inCat(rows, c))); }) : null]),
+      card('LOW', 'alert', 'tone-gold', 'منخفض الرصيد', [low.length ? countSizesWord(low.length) : 'لا يوجد ✓'],
+        ['وصلت إلى الحد الأدنى أو أقل', low.length ? split(function (c) { return countSizesWord(inCat(low, c).length); }) : null,
+         low.length ? { text: names(low), cls: 'names' } : null,
+         low.length ? { text: statusFilter === 'LOW' ? 'معروضة في الجدول · اضغط للإلغاء' : 'اضغط لعرضها في الجدول', cls: 'hint-link' } : null]),
+      card('OUT', 'ban', 'tone-rose', 'نفد رصيده', [out.length ? countSizesWord(out.length) : 'لا يوجد ✓'],
+        ['رصيدها صفر بعد أن كانت متوفرة', out.length ? split(function (c) { return countSizesWord(inCat(out, c).length); }) : null,
+         out.length ? { text: names(out), cls: 'names' } : null,
+         out.length ? { text: statusFilter === 'OUT' ? 'معروضة في الجدول · اضغط للإلغاء' : 'اضغط لعرضها في الجدول', cls: 'hint-link' } : null]))));
+  }
+  function filtered() {
+    var q = Norm.key(search.input.value.trim());
+    return data.rows.filter(function (r) {
+      if (statusFilter === 'LOW' || statusFilter === 'OUT') { if (r.status !== statusFilter) return false; }
+      if (fCat.value && r.category !== fCat.value) return false;
+      if (fSeason.value && r.seasonId !== fSeason.value) return false;
+      return !q || Norm.key(r.item + r.size).indexOf(q) >= 0 || Norm.key(r.item).indexOf(q) >= 0;
+    });
+  }
+  function render() {
+    var rows = filtered();
+    count.textContent = rows.length + ' صنف/مقاس';
+    clearer.update();
+    if (!rows.length) {
+      pager.classList.add('hidden');
+      clear(body).appendChild(data.rows.length ? clearer.empty('لا توجد نتائج مطابقة', 'جرّب تغيير البحث أو التصفية.')
+        : emptyState('layers', 'لا توجد أرصدة بعد', 'تظهر الأرصدة بعد إضافة الأصناف وتسجيل التوريد.'));
+      return;
+    }
+    var pages = Math.ceil(rows.length / PAGE);
+    if (page >= pages) page = pages - 1;
+    var slice = rows.slice(page * PAGE, (page + 1) * PAGE);
+    var withOpening = !!data.from;
+    var tbody = h('tbody');
+    slice.forEach(function (r, i) {
+      var tr = h('tr', null,
+        h('td', null, h('b', null, r.item)),
+        h('td', null, categoryPill(r.category)),
+        h('td', null, seasonPill(r.season)),
+        h('td', null, r.size === '—' ? h('span', { class: 'muted' }, 'بدون مقاس') : h('span', { class: 'chip-size' }, r.size)),
+        withOpening ? h('td', { class: 'muted' }, Fmt.num(opening(r))) : null,
+        h('td', { class: 'muted' }, Fmt.num(r.received)),
+        h('td', null, Fmt.num(r.issued)),
+        h('td', null, h('span', { class: 'qty ' + (r.status === 'OUT' ? 'out' : r.status === 'LOW' ? 'low' : '') }, Fmt.num(r.qty))),
+        h('td', { class: 'muted' }, r.unit),
+        h('td', { class: 'muted' }, Fmt.num(r.min)),
+        h('td', null, stockBadge(r.status)),
+        canIn ? h('td', null, h('div', { class: 'row-actions' },
+          iconBtn('truckIn', 'إضافة كمية', function () {
+            addQuantity(r.itemId, function () { App.cache.stockPage = null; App.cache.itemsPage = null; load(); });
+          }, 'success'))) : null);
+      tr.style.animationDelay = Math.min(i, 20) * 20 + 'ms';
+      tbody.appendChild(tr);
+    });
+    clear(body).appendChild(h('table', { class: 'tbl' },
+      h('thead', null, h('tr', null, h('th', null, 'الصنف'), h('th', null, 'الفئة'), h('th', null, 'الموسم'), h('th', null, 'المقاس'),
+        withOpening ? h('th', { title: 'الرصيد في بداية يوم ' + Fmt.date(data.from) }, 'رصيد أول المدة') : null,
+        h('th', null, 'الوارد'), h('th', null, 'المصروف'), h('th', null, 'المتبقي'), h('th', null, 'الوحدة'), h('th', null, 'الحد الأدنى'),
+        h('th', null, 'الحالة'), canIn ? h('th', null, '') : null)), tbody));
+    pager.classList.toggle('hidden', pages <= 1);
+    clear(pager).appendChild(h('span', null, 'صفحة ' + (page + 1) + ' من ' + pages));
+    pager.appendChild(h('div', { class: 'btns' },
+      h('button', { class: 'btn btn-sm', type: 'button', disabled: page === 0, onClick: function () { page--; render(); } }, 'السابق'),
+      h('button', { class: 'btn btn-sm', type: 'button', disabled: page >= pages - 1, onClick: function () { page++; render(); } }, 'التالي')));
+  }
+  /** Period text for the report: «من 01/11/2026 حتى اليوم» or «منذ بداية التشغيل». */
+  /**
+   * Balance at the start of the «من تاريخ» day: what remains now, minus what came in,
+   * plus what went out since then (all three already in the row; nothing more is read).
+   */
+  function opening(r) { return (Number(r.qty) || 0) - (Number(r.received) || 0) + (Number(r.issued) || 0); }
+  function periodText() {
+    return data && data.from ? 'من ' + Fmt.date(data.from) + ' حتى اليوم' : 'منذ بداية التشغيل';
+  }
+  /**
+   * Printable «المصروف والمتبقي» report (client: «طباعة الأصناف والمتبقي منها»):
+   * item, size, received, issued and what remains, exactly as filtered on screen.
+   * Printed in-page with window.print(), the method validated in Stage 0 (S0-10).
+   */
+  function printStock() {
+    var rows = filtered();
+    var now = new Date().toISOString();
+    var old = document.getElementById('print-root');
+    if (old) old.remove();
+    var withOpening = !!(data && data.from);
+    var tbody = h('tbody');
+    rows.forEach(function (r, i) {
+      tbody.appendChild(h('tr', null, h('td', null, i + 1), h('td', null, r.item), h('td', null, r.size),
+        withOpening ? h('td', null, Fmt.num(opening(r))) : null,
+        h('td', null, Fmt.num(r.received)), h('td', null, Fmt.num(r.issued)), h('td', null, h('b', null, Fmt.num(r.qty))), h('td', null, r.unit)));
+    });
+    var filters = [fCat.value ? 'الفئة: ' + fCat.options[fCat.selectedIndex].text : '', fSeason.value ? 'الموسم: ' + fSeason.options[fSeason.selectedIndex].text : '',
+                   statusFilter === 'LOW' ? 'الحالة: منخفض' : statusFilter === 'OUT' ? 'الحالة: نفد' : '',
+                   search.input.value.trim() ? 'بحث: ' + search.input.value.trim() : ''].filter(Boolean).join(' · ');
+    var root = h('div', { id: 'print-root', class: 'print-only' },
+      h('div', { class: 'print-head' },
+        h('div', null, h('h1', null, 'تقرير المصروف والمتبقي'),
+          h('div', null, withOpening
+            ? 'رصيد أول المدة في ' + Fmt.date(data.from) + '، والوارد والمصروف ' + periodText() + '، والمتبقي هو الرصيد وقت الطباعة (رصيد أول المدة + الوارد − المصروف).'
+            : 'الوارد والمصروف ' + periodText() + '، والمتبقي هو الرصيد وقت الطباعة.'),
+          h('div', null, (filters || 'جميع الأصناف') + ' — عدد الأصناف والمقاسات: ' + rows.length)),
+        h('div', null, 'طُبع بواسطة: ' + App.state.user.fullName, h('br'), Fmt.dateTime(now) + ' — ' + Fmt.hijri(now))),
+      h('table', { class: 'print-tbl' }, h('thead', null, h('tr', null, h('th', null, '#'), h('th', null, 'الصنف'), h('th', null, 'المقاس'),
+        withOpening ? h('th', null, 'رصيد أول المدة') : null,
+        h('th', null, 'الوارد'), h('th', null, 'المصروف'), h('th', null, 'المتبقي'), h('th', null, 'الوحدة'))), tbody));
+    document.body.appendChild(root);
+    window.addEventListener('afterprint', function () { root.remove(); }, { once: true });
+    window.print();
+  }
+  search.input.addEventListener('input', function () { if (data) { page = 0; render(); } });
+  [fCat, fSeason].forEach(function (f) { f.addEventListener('change', function () { if (data) { page = 0; setup(); render(); } }); });
+  fFrom.addEventListener('change', function () { page = 0; load(); });
+  load();
+};
+</script>

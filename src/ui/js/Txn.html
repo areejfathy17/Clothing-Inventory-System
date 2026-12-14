@@ -1,0 +1,756 @@
+<script>
+'use strict';
+/* ==========================================================================
+ * Transactions — IN (Stage 4) and OUT (Stage 5), one shared form and screen.
+ * Pick an item -> all its sizes appear in one row with a quantity box each;
+ * empty boxes are skipped. OUT shows, per size, what is available and what will
+ * remain (the client's «عند صرف صنف معين يتم معرفة المتبقي منه»).
+ * ========================================================================== */
+
+var TXN = {
+  IN: {
+    key: 'in', icon: 'truckIn', name: 'توريد', title: 'توريد جديد', correct: 'تصحيح التوريد ', dateLabel: 'تاريخ التوريد',
+    save: 'حفظ التوريد', confirmTitle: 'تأكيد التوريد', verb: 'سيتم تسجيل توريد', saved: 'تم حفظ التوريد رقم ',
+    list: 'عمليات التوريد', listSub: 'أحدث 50 عملية توريد.', empty: 'لا توجد عمليات توريد بعد', newBtn: 'توريد جديد',
+    detail: 'عملية توريد ', notesPh: 'اختياري، مثال: دفعة الشتاء', notAvailable: 'غير متاح للتوريد',
+    cancelEffect: 'وتُخصم كمياتها من الأرصدة', noItems: 'لا توجد أصناف نشطة. أضف الأصناف أولًا من شاشة الأصناف.'
+  },
+  OUT: {
+    key: 'out', icon: 'out', name: 'صرف', title: 'صرف جديد', correct: 'تصحيح الصرف ', dateLabel: 'تاريخ الصرف',
+    save: 'حفظ الصرف', confirmTitle: 'تأكيد الصرف', verb: 'سيتم تسجيل صرف', saved: 'تم حفظ الصرف رقم ',
+    list: 'عمليات الصرف', listSub: 'أحدث 50 عملية صرف.', empty: 'لا توجد عمليات صرف بعد', newBtn: 'صرف جديد',
+    detail: 'عملية صرف ', notesPh: 'اختياري. لا تكتب أسماء المرضى.', notAvailable: 'غير متاح للصرف (لا رصيد له)',
+    cancelEffect: 'وتُعاد كمياتها إلى الأرصدة', noItems: 'لا توجد أصناف لها رصيد. سجّل توريدًا أولًا.'
+  }
+};
+
+/** [{unit, qty}] or {unit: qty} -> "340 قطعة · 5 درزن" (never summed across units). */
+function totalsText(totals) {
+  var arr = Array.isArray(totals) ? totals : Object.keys(totals || {}).map(function (u) { return { unit: u, qty: totals[u] }; });
+  return arr.filter(function (x) { return x.qty; }).map(function (x) { return Fmt.num(x.qty) + ' ' + x.unit; }).join(' · ') || '—';
+}
+/** Accusative count of items for a sentence: «يتضمن صنفين». */
+function itemsCountText(n) { return n === 1 ? 'صنفًا واحدًا' : n === 2 ? 'صنفين' : n <= 10 ? n + ' أصناف' : n + ' صنفًا'; }
+/** Arabic-Indic digits typed on an Arabic keyboard -> Western digits. */
+function westernDigits(s) { return String(s).replace(/[٠-٩]/g, function (d) { return String(d.charCodeAt(0) - 1632); }); }
+function show(el, on) { el.style.display = on ? '' : 'none'; }
+/** «تيشيرت، حجاب، و3 أصناف أخرى» — which items a transaction holds (names = first few, count = all). */
+function itemsSummary(names, count) {
+  names = names || [];
+  if (count <= 3) return names.join('، ');
+  var rest = count - 2;
+  var other = rest === 1 ? 'صنف آخر' : rest === 2 ? 'صنفان آخران' : rest <= 10 ? rest + ' أصناف أخرى' : rest + ' صنفًا آخر';
+  return names.slice(0, 2).join('، ') + '، و' + other;
+}
+
+/* ------------------------------------------------------------------ form */
+/** opts: { prefillItemId, prefillItems, correcting, date, notes, onSaved(result) } */
+function openTxnForm(type, opts) {
+  opts = opts || {};
+  return Api.call(TXN[type].key + '.form').then(function (fd) { buildTxnForm(type, fd, opts); })
+    .catch(function (e) { toast(e.message, 'error', 6000); });
+}
+function openInForm(opts) { return openTxnForm('IN', opts); }
+function openOutForm(opts) { return openTxnForm('OUT', opts); }
+
+function buildTxnForm(type, fd, opts) {
+  var T = TXN[type], isOut = type === 'OUT', k = T.key;
+  var err = h('div');
+  var byId = {};
+  fd.items.forEach(function (it) { byId[it.itemId] = it; });
+  var dateIn = h('input', { id: k + '-date', class: 'input', type: 'date', value: fd.today, max: fd.today, dir: 'ltr', disabled: !fd.canBackdate });
+  var notes = inputControl(k + '-notes', null, { maxlength: '500', placeholder: T.notesPh });
+  var search = inputControl(k + '-search', 'search', { type: 'search', placeholder: 'ابحث عن صنف بالاسم أو الاسم البديل لإضافته…' });
+  var list = h('div', { class: 'picker-list' });
+  show(list, false);
+  var picker = h('div', { class: 'picker' }, search, list);
+  var blocksEl = h('div', { class: 'txn-blocks' });
+  var empty = h('div', { class: 'hint' }, fd.items.length ? 'لم تُضف أصناف بعد. ابحث عن الصنف ثم اختره.' : T.noItems);
+  // IN: a size not on for the item yet can be switched on from here without losing what was typed.
+  // items.manage -> the full sizes window; anyone who records IN -> add-only, from the item's own group.
+  var canSizes = !isOut && App.can('items.manage');
+  var total = h('div', { class: 'txn-total' });
+  var blocks = [];
+  var idem = uuid();
+
+  function findBlock(itemId) { return blocks.filter(function (b) { return b.item.itemId === itemId; })[0]; }
+
+  function showList() {
+    var q = Norm.key(search.input.value.trim());
+    clear(list);
+    if (!q) { show(list, false); return; }
+    var hits = fd.items.filter(function (it) {
+      return Norm.key(it.name).indexOf(q) >= 0 || Norm.split(it.aliases).some(function (a) { return Norm.key(a).indexOf(q) >= 0; });
+    }).slice(0, 8);
+    if (!hits.length) list.appendChild(h('div', { class: 'hint', style: 'padding:10px 12px' },
+      isOut ? 'لا توجد أصناف مطابقة لها رصيد.' : 'لا توجد أصناف مطابقة.'));
+    hits.forEach(function (it) {
+      var added = !!findBlock(it.itemId);
+      var info = added ? 'مضاف في هذه العملية'
+        : isOut ? 'المتاح: ' + Fmt.num(it.sizes.reduce(function (s, z) { return s + z.qty; }, 0)) + ' ' + it.unit
+        : (it.noSize ? 'بدون مقاس' : it.sizes.length + ' مقاسات') + ' · ' + it.unit;
+      var b = h('button', { type: 'button' }, h('span', null, it.name, ' ', categoryPill(it.category)), h('span', { class: 'muted' }, info));
+      b.addEventListener('click', function () { addBlock(it); search.input.value = ''; showList(); });
+      list.appendChild(b);
+    });
+    show(list, true);
+  }
+  search.input.addEventListener('input', showList);
+  search.input.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); var f = list.querySelector('button'); if (f) f.click(); }
+    if (e.key === 'Escape' && search.input.value) { e.stopPropagation(); search.input.value = ''; showList(); }
+  });
+
+  function addBlock(it) {
+    var ex = findBlock(it.itemId);
+    if (ex) { // the same item is never added twice: point to the existing one
+      var f0 = ex.el.querySelector('input');
+      if (f0) f0.focus();
+      toast('الصنف «' + it.name + '» مضاف مسبقًا في هذه العملية.', '', 3500);
+      return;
+    }
+    var blk = { item: it, inputs: {}, avail: {}, rest: {} };
+    var grid = buildGrid(blk, it);
+    var more = !isOut && !it.noSize ? h('button', { class: 'link', type: 'button', style: 'margin-top:8px' },
+      canSizes ? '+ تفعيل مقاس آخر' : '+ مقاس وصل لأول مرة') : null;
+    if (more) {
+      more.addEventListener('click', function () { busy(more, function () { return canSizes ? activateSizes(blk) : addArrivedSizes(blk); }); });
+      show(more, canSizes || (it.more || []).length > 0);
+    }
+    blk.moreEl = more;
+    blk.el = h('div', { class: 'txn-block' },
+      h('div', { class: 'tb-head' }, h('b', null, it.name), categoryPill(it.category), h('span', { class: 'muted grow' }, it.unit),
+        iconBtn('trash', 'إزالة الصنف', function () { blocks.splice(blocks.indexOf(blk), 1); blk.el.remove(); refresh(); }, 'danger')),
+      grid, more,
+      isOut && it.zero && it.zero.length ? h('div', { class: 'hint', style: 'margin-top:6px' }, 'نفد: ' + it.zero.join('، ')) : null);
+    blk.grid = grid;
+    blocks.push(blk);
+    blocksEl.appendChild(blk.el);
+    refresh();
+    var first = grid.querySelector('input');
+    if (first) setTimeout(function () { first.focus(); }, 30);
+  }
+
+  /** The quantity boxes of one item (one per active size; OUT also shows what is available). */
+  function buildGrid(blk, it) {
+    var grid = h('div', { class: 'qty-grid' });
+    blk.inputs = {}; blk.avail = {}; blk.rest = {}; blk.availEl = null;
+    it.sizes.forEach(function (z) {
+      var inp = h('input', { class: 'input', type: 'text', inputmode: 'numeric', dir: 'ltr', autocomplete: 'off',
+                             'aria-label': 'كمية ' + it.name + (z.label ? ' مقاس ' + z.label : '') });
+      inp.addEventListener('input', function () { inp.classList.remove('invalid'); blk.el.classList.remove('has-error'); updateLive(); });
+      blk.inputs[z.sizeId] = inp;
+      var cell = h('div', { class: 'qty-cell' }, h('label', null, it.noSize ? 'الكمية' : z.label));
+      if (isOut) {
+        blk.avail[z.sizeId] = z.qty;
+        blk.availEl = blk.availEl || {};
+        blk.availEl[z.sizeId] = h('small', { class: 'avail' }, 'المتاح: ' + Fmt.num(z.qty));
+        blk.rest[z.sizeId] = h('small', { class: 'rest' });
+        cell.appendChild(blk.availEl[z.sizeId]);
+      }
+      cell.appendChild(inp);
+      if (isOut) cell.appendChild(blk.rest[z.sizeId]);
+      grid.appendChild(cell);
+    });
+    return grid;
+  }
+
+  /**
+   * «+ تفعيل مقاس آخر»: the usual sizes window for this item, then this item's boxes are
+   * rebuilt from fresh form data; quantities already typed stay in their boxes.
+   */
+  function activateSizes(blk) {
+    var itemId = blk.item.itemId;
+    return Api.call('items.page').then(function (d) {
+      var view = d.items.filter(function (x) { return x.itemId === itemId; })[0];
+      if (!view) { toast('تعذّر العثور على الصنف.', 'error'); return; }
+      openSizesModal(view, d.ref, function () { reloadBlock(blk); });
+    }).catch(function (e) { toast(e.message, 'error', 6000); });
+  }
+
+  /** «+ مقاس وصل لأول مرة» (in.add): tick sizes of the item's group that are not on yet. Nothing else. */
+  function addArrivedSizes(blk) {
+    var it = blk.item, on = {}, err = h('div'), idem = uuid();
+    var picks = h('div', { class: 'size-picks' }, (it.more || []).map(function (z) {
+      var cb = h('input', { type: 'checkbox', 'aria-label': 'المقاس ' + z.label });
+      cb.addEventListener('change', function () { on[z.sizeId] = cb.checked; });
+      return h('label', { class: 'size-pick' }, cb, h('span', null, z.label));
+    }));
+    openModal({
+      title: 'مقاس وصل لأول مرة — «' + it.name + '»', icon: 'layers',
+      body: h('div', null, err,
+        h('p', { class: 'hint', style: 'margin-top:0' }, 'اختر المقاسات التي وصلت في هذه الدفعة ولم تُسجَّل لهذا الصنف من قبل. ' +
+          'المقاس غير الموجود في القائمة يضيفه المسؤول من شاشة «المقاسات».'), picks),
+      actions: [{ label: 'إضافة', kind: 'primary', icon: 'check', onClick: function () {
+        clear(err);
+        var ids = Object.keys(on).filter(function (id) { return on[id]; });
+        if (!ids.length) { showError(err, { message: 'اختر مقاسًا واحدًا على الأقل.' }); return Promise.reject(); }
+        return Api.call('items.addSizes', { itemId: it.itemId, sizeIds: ids }, { write: true, idem: idem })
+          .then(function () {
+            toast(ids.length === 1 ? 'تمت إضافة المقاس.' : 'تمت إضافة المقاسات.', 'success');
+            App.cache.itemsPage = null; App.cache.stockPage = null;
+            reloadBlock(blk);
+          })
+          .catch(function (e) { showError(err, e); return Promise.reject(e); });
+      } }, { label: 'إلغاء' }]
+    });
+    return Promise.resolve();
+  }
+
+  /** Rebuild one item's boxes from fresh form data; quantities already typed stay in their boxes. */
+  function reloadBlock(blk) {
+    var itemId = blk.item.itemId;
+    return Api.call(k + '.form').then(function (fd2) {
+      var fresh = fd2.items.filter(function (x) { return x.itemId === itemId; })[0];
+      if (!fresh || !blk.el.isConnected) return;
+      var typed = {};
+      Object.keys(blk.inputs).forEach(function (sz) { typed[sz] = blk.inputs[sz].value; });
+      byId[itemId] = fresh;
+      fd.items = fd.items.map(function (x) { return x.itemId === itemId ? fresh : x; });
+      blk.item = fresh;
+      var grid = buildGrid(blk, fresh);
+      Object.keys(typed).forEach(function (sz) { if (blk.inputs[sz]) blk.inputs[sz].value = typed[sz]; });
+      blk.grid.replaceWith(grid);
+      blk.grid = grid;
+      if (blk.moreEl) show(blk.moreEl, canSizes || (fresh.more || []).length > 0);
+      refresh();
+    }).catch(function (e) { toast(e.message, 'error', 6000); });
+  }
+
+  /** Lines from the quantity boxes. mark=true highlights invalid boxes. OUT: more than available = invalid. */
+  function collect(mark) {
+    var lines = [], bad = 0, over = 0;
+    blocks.forEach(function (b) {
+      Object.keys(b.inputs).forEach(function (sizeId) {
+        var inp = b.inputs[sizeId];
+        var v = westernDigits(inp.value).trim();
+        if (!v) return;
+        if (!/^\d{1,8}$/.test(v) || Number(v) < 1) { bad++; if (mark) inp.classList.add('invalid'); return; }
+        if (isOut && Number(v) > b.avail[sizeId]) { over++; if (mark) inp.classList.add('invalid'); return; }
+        lines.push({ itemId: b.item.itemId, sizeId: sizeId, qty: Number(v) });
+      });
+    });
+    return { lines: lines, bad: bad, over: over };
+  }
+  function totalsOf(lines) {
+    var t = {};
+    lines.forEach(function (l) { var u = byId[l.itemId].unit; t[u] = (t[u] || 0) + l.qty; });
+    return t;
+  }
+  function itemCount(lines) {
+    var s = {};
+    lines.forEach(function (l) { s[l.itemId] = true; });
+    return Object.keys(s).length;
+  }
+  /** Live total, and for OUT what remains under each box (red when more than available). */
+  function updateLive() {
+    if (isOut) {
+      blocks.forEach(function (b) {
+        Object.keys(b.inputs).forEach(function (sizeId) {
+          var v = westernDigits(b.inputs[sizeId].value).trim();
+          var el = b.rest[sizeId], av = b.avail[sizeId];
+          el.classList.remove('over');
+          if (!v || !/^\d{1,8}$/.test(v)) { el.textContent = ''; return; }
+          var left = av - Number(v);
+          if (left < 0) { el.textContent = 'أكبر من المتاح (' + Fmt.num(av) + ')'; el.classList.add('over'); }
+          else el.textContent = 'المتبقي: ' + Fmt.num(left);
+        });
+      });
+    }
+    var c = collect(false);
+    clear(total).appendChild(h('span', null, 'الإجمالي'));
+    total.appendChild(h('span', null, c.lines.length ? totalsText(totalsOf(c.lines)) : '—'));
+  }
+  function refresh() { show(empty, !blocks.length); show(total, blocks.length > 0); updateLive(); }
+
+  function markErrors(e) {
+    var ds = (e && e.details && e.details.lines) || [];
+    ds.forEach(function (d) {
+      var b = findBlock(d.itemId);
+      if (!b) return;
+      b.el.classList.add('has-error');
+      var sz = d.sizeId || '';
+      if (b.inputs[sz]) b.inputs[sz].classList.add('invalid');
+      // OUT refused for stock: show the balance as it is NOW (someone else may have issued meanwhile).
+      if (isOut && typeof d.available === 'number' && b.availEl && b.availEl[sz]) {
+        b.avail[sz] = d.available;
+        b.availEl[sz].textContent = 'المتاح: ' + Fmt.num(d.available);
+      }
+    });
+    if (isOut) updateLive();
+    var msgs = ds.filter(function (d) { return d.message; });
+    if (msgs.length) err.appendChild(h('ul', { class: 'txn-errors alert error' }, msgs.map(function (d) { return h('li', null, d.message); })));
+  }
+
+  function send(lines, date, confirmLarge) {
+    return Api.call(k + '.create', { date: date, notes: notes.input.value, lines: lines, confirmLarge: confirmLarge }, { write: true, idem: idem })
+      .then(function (r) {
+        App.cache.itemsPage = null; App.cache.stockPage = null; App.cache[k + 'Page'] = null;
+        if (isOut) setTimeout(function () { outResult(r, byId, opts); }, 0);
+        else toast(T.saved + r.txnNo + ' بإجمالي ' + totalsText(totalsOf(lines)) + '.', 'success', 7000);
+        if (opts.onSaved) opts.onSaved(r);
+      })
+      .catch(function (e) {
+        if (e.code === 'ERR-TXN-LARGE') {
+          return confirmDialog({ title: 'كميات أكبر من المعتاد', message: e.message, ok: 'نعم، الكميات صحيحة', icon: 'alert' })
+            .then(function (ok) { return ok ? send(lines, date, true) : Promise.reject(e); });
+        }
+        showError(err, e);
+        markErrors(e);
+        return Promise.reject(e);
+      });
+  }
+
+  function submit() {
+    clear(err);
+    var c = collect(true);
+    if (c.bad) { showError(err, { message: 'توجد كميات غير صحيحة (مظللة بالأحمر). الكمية عدد صحيح أكبر من صفر.' }); return Promise.reject(); }
+    if (c.over) { showError(err, { message: 'توجد كميات أكبر من الرصيد المتاح (مظللة بالأحمر). المتاح مكتوب فوق كل خانة.' }); return Promise.reject(); }
+    if (!c.lines.length) { showError(err, { message: 'يجب إدخال كمية لصنف واحد على الأقل.' }); return Promise.reject(); }
+    if (c.lines.length > fd.maxLines) {
+      showError(err, { message: 'تجاوزت العملية الحد الأقصى لعدد السطور (' + fd.maxLines + ' سطرًا). قسّمها على أكثر من عملية.' });
+      return Promise.reject();
+    }
+    var date = dateIn.value || fd.today;
+    var msg = T.verb + ' بتاريخ ' + Fmt.date(date) + ' يتضمن ' + itemsCountText(itemCount(c.lines)) +
+              ' بإجمالي ' + totalsText(totalsOf(c.lines)) + '.';
+    return confirmDialog({ title: T.confirmTitle, message: msg, ok: 'تأكيد الحفظ', icon: T.icon })
+      .then(function (ok) { return ok ? send(c.lines, date, false) : Promise.reject(); });
+  }
+
+  openModal({
+    title: opts.correcting ? T.correct + opts.correcting : T.title, icon: T.icon, wide: true, dismissible: false,
+    body: h('div', null, err,
+      opts.correcting ? h('div', { class: 'alert info' }, icon('info'), h('div', null,
+        'أُلغيت العملية ' + opts.correcting + '. هذه أصنافها وكمياتها: عدّل ما يلزم ثم احفظ لتسجيلها كعملية جديدة.',
+        opts.date && opts.date !== fd.today && !fd.canBackdate
+          ? ' تاريخ العملية الأصلية ' + Fmt.date(opts.date) + '؛ ستُسجَّل بتاريخ اليوم لأن تسجيل تاريخ سابق يتطلب صلاحية خاصة.' : '')) : null,
+      h('div', { class: 'grid-2' },
+        field(T.dateLabel, dateIn, { hint: fd.canBackdate ? 'يمكن اختيار تاريخ سابق، ولا يُقبل تاريخ في المستقبل.'
+                                                          : 'تاريخ اليوم. تسجيل تاريخ سابق يتطلب صلاحية خاصة.' }),
+        field('ملاحظات', notes)),
+      field('الأصناف', picker), empty, blocksEl, total),
+    actions: [{ label: T.save, kind: 'primary', icon: 'check', onClick: submit }, { label: 'إلغاء' }]
+  });
+  refresh();
+  if (opts.prefillItemId) {
+    if (byId[opts.prefillItemId]) addBlock(byId[opts.prefillItemId]);
+    else toast('هذا الصنف ' + T.notAvailable + '.', 'error', 5000);
+  }
+  // «تصحيح»: the cancelled transaction's items and quantities, ready to edit.
+  if (opts.prefillItems) {
+    if (opts.date && fd.canBackdate && opts.date <= fd.today) dateIn.value = opts.date;
+    if (opts.notes) notes.input.value = opts.notes;
+    var skipped = [];
+    opts.prefillItems.forEach(function (g) {
+      var it = byId[g.itemId];
+      if (!it) { skipped.push(g.name); return; }
+      addBlock(it);
+      var b = findBlock(it.itemId);
+      g.lines.forEach(function (l) {
+        if (b.inputs[l.sizeId] !== undefined) b.inputs[l.sizeId].value = String(l.qty);
+        else skipped.push(g.name + (l.sizeId ? ' (مقاس غير متاح)' : ''));
+      });
+    });
+    updateLive();
+    if (skipped.length) toast('لم تُنقل هذه الأصناف لأنها لم تعد متاحة: ' + skipped.join('، '), 'error', 8000);
+  }
+}
+
+/** «تم الصرف»: what was issued and what remains now, per item and size. */
+function outResult(r, byId, opts) {
+  var tbody = h('tbody');
+  r.lines.forEach(function (l) {
+    var it = byId[l.itemId] || { name: '—', unit: '', sizes: [] };
+    var z = (it.sizes || []).filter(function (s) { return s.sizeId === l.sizeId; })[0];
+    tbody.appendChild(h('tr', null, h('td', null, h('b', null, it.name)), h('td', null, z && z.label ? z.label : '—'),
+      h('td', null, h('span', { class: 'qty' }, Fmt.num(l.qty)), ' ', h('span', { class: 'muted' }, it.unit)),
+      h('td', null, h('span', { class: 'qty' + (l.remaining <= 0 ? ' out' : '') }, Fmt.num(l.remaining)), ' ', h('span', { class: 'muted' }, it.unit))));
+  });
+  openModal({
+    title: 'تم الصرف — ' + r.txnNo, icon: 'checkCircle', wide: true,
+    body: h('div', null,
+      h('p', { style: 'margin-top:0;color:var(--text-2)' }, 'سُجّلت العملية بتاريخ ' + Fmt.date(r.date) + '. هذا ما صُرف وما تبقّى الآن:'),
+      h('div', { class: 'table-wrap', style: 'border:1px solid var(--border);border-radius:14px' },
+        h('table', { class: 'tbl' }, h('thead', null, h('tr', null, h('th', null, 'الصنف'), h('th', null, 'المقاس'),
+          h('th', null, 'المصروف'), h('th', null, 'المتبقي'))), tbody))),
+    actions: [
+      { label: 'صرف جديد', kind: 'primary', icon: 'plus', onClick: function () { setTimeout(function () { openOutForm({ onSaved: opts.onSaved }); }, 0); } },
+      { label: 'إغلاق' }
+    ]
+  });
+}
+
+/* ------------------------------------------------------------------ cancel */
+/** May the current user cancel this transaction? (OWN = own transactions only, ALL = any.) */
+function canCancelTxn(t, perm) {
+  if (t.status !== 'ACTIVE' || !App.can(perm)) return false;
+  if (App.state.user.role === 'ADMIN') return true;
+  var lvl = App.state.perms && App.state.perms[perm];
+  return lvl === 'ALL' || (lvl === 'OWN' && t.createdBy === App.state.user.userId);
+}
+
+/**
+ * Ask for the reason, cancel, and (correct=true) reopen the form with the same
+ * items and quantities. onDone() refreshes the screen.
+ */
+function cancelTxnDialog(type, t, correct, onDone) {
+  var T = TXN[type];
+  var err = h('div');
+  var reason = h('textarea', { id: 'cx-reason', class: 'input', maxlength: '500', placeholder: 'مثال: الوحدة مسجّلة خطأ، أو الكمية غير صحيحة' });
+  var idem = uuid();
+  openModal({
+    title: correct ? 'تصحيح العملية ' + t.txnNo : 'إلغاء العملية ' + t.txnNo, icon: correct ? 'edit' : 'alert', tone: 'tone-rose',
+    body: h('div', null, err,
+      h('p', { style: 'margin-top:0;color:var(--text-2)' },
+        'ستُلغى العملية ' + T.cancelEffect + '، ويبقى رقمها ظاهرًا بعلامة «ملغاة» مع سبب الإلغاء. لا يمكن التراجع عن الإلغاء.',
+        correct ? ' بعد الإلغاء يُفتح نموذج جديد بنفس الأصناف والكميات لتعديلها وحفظها كعملية جديدة.' : ''),
+      field('سبب الإلغاء', reason, { required: true })),
+    actions: [{ label: correct ? 'إلغاء ثم تصحيح' : 'تأكيد الإلغاء', kind: 'danger', icon: 'check', onClick: function () {
+      clear(err);
+      if (reason.value.trim().length < 3) { showError(err, { message: 'يرجى كتابة سبب الإلغاء (3 أحرف على الأقل).' }); return Promise.reject(); }
+      return Api.call(T.key + '.cancel', { txnNo: t.txnNo, reason: reason.value, version: t.version }, { write: true, idem: idem })
+        .then(function () {
+          toast('أُلغيت العملية ' + t.txnNo + ' وعُدّلت الأرصدة.', 'success', 6000);
+          App.cache.itemsPage = null; App.cache.stockPage = null; App.cache[T.key + 'Page'] = null;
+          if (onDone) onDone();
+          if (correct) {
+            openTxnForm(type, { correcting: t.txnNo, prefillItems: t.items, date: t.date,
+                                notes: ('تصحيح للعملية ' + t.txnNo + (t.notes ? ' — ' + t.notes : '')).slice(0, 500), onSaved: onDone });
+          }
+        })
+        .catch(function (e) { showError(err, e); return Promise.reject(e); });
+    } }, { label: 'تراجع' }]
+  });
+}
+
+/** «إضافة كمية» shortcut from the items and stock screens. */
+function addQuantity(itemId, onSaved) {
+  return openInForm({ prefillItemId: itemId, onSaved: onSaved });
+}
+
+/* ------------------------------------------------------------------ IN / OUT screens */
+function txnScreen(type, el) {
+  var T = TXN[type], k = T.key;
+  var canAdd = App.can(k + '.add');
+  var body = h('div', { class: 'table-wrap' }, skeletonRows(5));
+  var pager = h('div', { class: 'pager hidden' });
+  var addBtn = canAdd ? h('button', { class: 'btn btn-primary', type: 'button', onClick: function () { openTxnForm(type, { onSaved: load }); } },
+    icon('plus'), T.newBtn) : null;
+  var printBtn = App.can(k + '.print') ? h('button', { class: 'btn', type: 'button', onClick: function () { printList(); } }, icon('chart'), 'طباعة') : null;
+
+  // ---- filters (applied on the server)
+  var search = inputControl(k + '-q', 'search', { type: 'search', placeholder: 'رقم العملية، أو اسم صنف، أو كلمة من الملاحظات…' });
+  var fFrom = h('input', { id: k + '-from', class: 'input', type: 'date', dir: 'ltr', style: 'width:auto;min-height:42px', 'aria-label': 'من تاريخ' });
+  var fTo = h('input', { id: k + '-to', class: 'input', type: 'date', dir: 'ltr', style: 'width:auto;min-height:42px', 'aria-label': 'إلى تاريخ' });
+  var fBy = selectEl(k + '-by', [{ value: '', label: 'سجّلها: الكل' }], '', { class: 'select select-sm', style: 'width:auto' });
+  var fCancelled = h('input', { id: k + '-cx', type: 'checkbox' });
+  var count = h('span', { class: 'count' });
+  var pageNo = 0, data = null, seq = 0, timer = null;
+  var clearer = filterClearer([
+    { active: function () { return !!search.input.value.trim(); }, reset: function () { search.input.value = ''; } },
+    { active: function () { return !!fFrom.value; }, reset: function () { fFrom.value = ''; } },
+    { active: function () { return !!fTo.value; }, reset: function () { fTo.value = ''; } },
+    { active: function () { return !!fBy.value; }, reset: function () { fBy.value = ''; } },
+    { active: function () { return fCancelled.checked; }, reset: function () { fCancelled.checked = false; } }
+  ], function () { clearTimeout(timer); reload(); });
+
+  clear(el).appendChild(h('div', { class: 'page card' },
+    h('div', { class: 'card-head' }, h('div', null, h('h3', null, T.list),
+      h('p', null, 'لتعديل عملية مسجّلة استخدم زر «تصحيح»: تُلغى العملية ويُفتح نموذج بنفس بياناتها لتعديلها وحفظها.')),
+      h('div', { class: 'row-actions', style: 'gap:8px' }, printBtn, addBtn)),
+    h('div', { class: 'toolbar' }, h('div', { class: 'grow' }, search),
+      h('label', { class: 'from-filter' }, h('span', { class: 'muted' }, 'من'), fFrom),
+      h('label', { class: 'from-filter' }, h('span', { class: 'muted' }, 'إلى'), fTo),
+      fBy, h('label', { class: 'from-filter' }, fCancelled, h('span', null, 'إظهار الملغاة')), clearer.el, count),
+    body, pager));
+
+  function filters() {
+    return { q: search.input.value.trim(), from: fFrom.value, to: fTo.value, by: fBy.value, showCancelled: fCancelled.checked, page: pageNo };
+  }
+  function isDefault(f) { return !f.q && !f.from && !f.to && !f.by && !f.showCancelled && !f.page; }
+
+  function load() {
+    var f = filters(), my = ++seq;
+    if (isDefault(f) && App.cache[k + 'Page']) render(App.cache[k + 'Page']);
+    return Api.call(k + '.page', f).then(function (d) {
+      if (my !== seq) return; // a newer filter is on its way
+      if (isDefault(f)) App.cache[k + 'Page'] = d;
+      render(d);
+    }).catch(function (e) { clear(body).appendChild(h('div', { class: 'card-body' }, errorBox(e))); });
+  }
+  function reload() { pageNo = 0; load(); }
+  search.input.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(reload, 350); });
+  [fFrom, fTo, fBy, fCancelled].forEach(function (x) { x.addEventListener('change', reload); });
+
+  function render(d) {
+    data = d;
+    var cur = fBy.value;
+    clear(fBy).appendChild(h('option', { value: '' }, 'سجّلها: الكل'));
+    (d.users || []).forEach(function (u) { fBy.appendChild(h('option', { value: u.userId }, u.name)); });
+    fBy.value = cur;
+    count.textContent = (d.total === undefined ? d.rows.length : d.total) + ' عملية';
+    clearer.update();
+    var pages = Math.max(1, Math.ceil((d.total || 0) / (d.pageSize || 50)));
+    pager.classList.toggle('hidden', pages <= 1);
+    clear(pager).appendChild(h('span', null, 'صفحة ' + (pageNo + 1) + ' من ' + pages));
+    pager.appendChild(h('div', { class: 'btns' },
+      h('button', { class: 'btn btn-sm', type: 'button', disabled: pageNo === 0, onClick: function () { pageNo--; load(); } }, 'السابق'),
+      h('button', { class: 'btn btn-sm', type: 'button', disabled: pageNo >= pages - 1, onClick: function () { pageNo++; load(); } }, 'التالي')));
+    if (!d.rows.length) {
+      var filtered = !isDefault(filters());
+      clear(body).appendChild(filtered ? clearer.empty('لا توجد عمليات مطابقة', 'جرّب تغيير البحث أو الفترة، أو فعّل «إظهار الملغاة».')
+        : emptyState(T.icon, T.empty, canAdd ? 'ابدأ بزر «' + T.newBtn + '».' : ''));
+      return;
+    }
+    var tbody = h('tbody');
+    d.rows.forEach(function (r, i) {
+      var cancelled = r.status === 'CANCELLED';
+      var tr = h('tr', { class: 'clickable' + (cancelled ? ' archived' : '') },
+        h('td', { class: 'nowrap' }, h('b', { class: 'ltr-num' }, r.txnNo),
+          cancelled ? h('div', null, h('span', { class: 'badge off' }, 'ملغاة')) : null),
+        h('td', { class: 'nowrap' }, h('div', null, Fmt.date(r.date)), h('small', { class: 'muted' }, Fmt.hijri(r.date))),
+        h('td', null, itemsSummary(r.items, r.itemCount)),
+        h('td', { class: 'nowrap' }, totalsText(r.totals)),
+        h('td', null, r.by),
+        h('td', { class: 'muted' }, r.notes || '—'),
+        h('td', null, rowActions(r)));
+      tr.style.animationDelay = Math.min(i, 20) * 25 + 'ms';
+      tr.addEventListener('click', function () { details(r.txnNo); });
+      tbody.appendChild(tr);
+    });
+    clear(body).appendChild(h('table', { class: 'tbl' },
+      h('thead', null, h('tr', null, h('th', null, 'رقم العملية'), h('th', null, 'التاريخ'), h('th', null, 'الأصناف'),
+        h('th', null, 'الكمية'), h('th', null, 'سجّلها'), h('th', null, 'ملاحظات'), h('th', { style: 'text-align:left' }, 'الإجراءات'))),
+      tbody));
+  }
+
+  /** Visible actions, so nobody has to guess that a row can be opened or corrected. */
+  function rowActions(r) {
+    var box = h('div', { class: 'row-actions' }, iconBtn('eye', 'عرض التفاصيل', function () { details(r.txnNo); }));
+    if (canCancelTxn(r, k + '.cancel')) {
+      if (canAdd) box.appendChild(iconBtn('edit', 'تصحيح', function () { withTxn(r.txnNo, function (t) { cancelTxnDialog(type, t, true, load); }); }));
+      box.appendChild(iconBtn('x', 'إلغاء', function () { withTxn(r.txnNo, function (t) { cancelTxnDialog(type, t, false, load); }); }, 'danger'));
+    }
+    return box;
+  }
+  function withTxn(txnNo, fn) {
+    Api.call(k + '.get', { txnNo: txnNo }).then(fn).catch(function (e) { toast(e.message, 'error', 6000); });
+  }
+
+  function details(txnNo) {
+    withTxn(txnNo, function (t) {
+      // One card per item: name and total on top, then a small box per size (size above, quantity below),
+      // so a size like 39 is never read as a quantity.
+      var itemsEl = h('div', { class: 'txd-items' });
+      t.items.forEach(function (g) {
+        itemsEl.appendChild(h('div', { class: 'txd-item' },
+          h('div', { class: 'txd-head' }, h('b', null, g.name), categoryPill(g.category),
+            g.sizes.length ? null : h('span', { class: 'muted' }, 'بدون مقاس'), h('span', { class: 'grow' }),
+            h('span', { class: 'txd-total' }, 'الإجمالي: ', h('b', null, Fmt.num(g.total)), ' ' + g.unit)),
+          g.sizes.length ? h('div', { class: 'size-boxes' }, g.sizes.map(function (z) {
+            return h('div', { class: 'size-box' }, h('small', null, z.size), h('b', null, Fmt.num(z.qty)));
+          })) : null));
+      });
+      var close;
+      var actions = canCancelTxn(t, k + '.cancel') ? [
+        canAdd ? h('button', { class: 'btn', type: 'button', onClick: function () { close(); cancelTxnDialog(type, t, true, load); } },
+          icon('edit'), 'تصحيح') : null,
+        h('button', { class: 'btn btn-danger', type: 'button', onClick: function () { close(); cancelTxnDialog(type, t, false, load); } },
+          icon('x'), 'إلغاء العملية')
+      ] : null;
+      close = openDrawer(T.detail + t.txnNo, h('span', { class: 'muted' }, Fmt.date(t.date) + ' — ' + Fmt.hijri(t.date)), h('div', null,
+        t.status === 'CANCELLED' ? h('div', { class: 'alert warn' }, icon('alert'), h('div', null,
+          h('b', null, 'عملية ملغاة'), ' — ألغاها ' + (t.cancelledBy || '—') + ' في ' + Fmt.dateTime(t.cancelledAt) + '.',
+          h('div', null, 'السبب: ' + (t.cancelReason || '—')),
+          h('div', { class: 'muted' }, 'كمياتها غير محسوبة في الأرصدة.'))) : null,
+        h('div', { class: 'meta-grid' },
+          h('div', null, h('span', null, 'سجّلها'), h('b', null, t.by)),
+          h('div', null, h('span', null, 'وقت التسجيل'), h('b', null, Fmt.dateTime(t.createdAt))),
+          h('div', null, h('span', null, 'الكمية'), h('b', null, totalsText(t.totals))),
+          h('div', null, h('span', null, 'عدد الأصناف'), h('b', null, Fmt.num(t.items.length)))),
+        t.notes ? h('p', null, h('span', { class: 'muted' }, 'ملاحظات: '), t.notes) : null,
+        itemsEl), actions);
+    });
+  }
+
+  /** «تقرير عمليات التوريد/الصرف»: every transaction matching the filters (not just this page). */
+  function printList() {
+    var f = filters();
+    f.all = true;
+    return Api.call(k + '.page', f).then(function (d) {
+      var now = new Date().toISOString();
+      var old = document.getElementById('print-root');
+      if (old) old.remove();
+      var tbody = h('tbody');
+      d.rows.forEach(function (r, i) {
+        tbody.appendChild(h('tr', null, h('td', null, i + 1), h('td', null, r.txnNo + (r.status === 'CANCELLED' ? ' (ملغاة)' : '')),
+          h('td', null, Fmt.date(r.date)), h('td', null, r.items.join('، ')), h('td', null, totalsText(r.totals)),
+          h('td', null, r.by), h('td', null, r.notes || '')));
+      });
+      var parts = [f.from || f.to ? 'الفترة: ' + (f.from ? 'من ' + Fmt.date(f.from) + ' ' : '') + (f.to ? 'إلى ' + Fmt.date(f.to) : 'حتى اليوم') : 'كل الفترات',
+                   f.by ? 'سجّلها: ' + fBy.options[fBy.selectedIndex].text : '', f.q ? 'بحث: ' + f.q : '',
+                   f.showCancelled ? 'تشمل الملغاة' : 'دون الملغاة'].filter(Boolean).join(' · ');
+      var root = h('div', { id: 'print-root', class: 'print-only' },
+        h('div', { class: 'print-head' },
+          h('div', null, h('h1', null, 'تقرير ' + T.list), h('div', null, parts + ' — عدد العمليات: ' + d.rows.length +
+            (d.total > d.rows.length ? ' (من أصل ' + d.total + '؛ ضيّق الفترة لطباعة الباقي)' : ''))),
+          h('div', null, 'طُبع بواسطة: ' + App.state.user.fullName, h('br'), Fmt.dateTime(now) + ' — ' + Fmt.hijri(now))),
+        h('table', { class: 'print-tbl' }, h('thead', null, h('tr', null, h('th', null, '#'), h('th', null, 'رقم العملية'), h('th', null, 'التاريخ'),
+          h('th', null, 'الأصناف'), h('th', null, 'الكمية'), h('th', null, 'سجّلها'), h('th', null, 'ملاحظات'))), tbody));
+      document.body.appendChild(root);
+      window.addEventListener('afterprint', function () { root.remove(); }, { once: true });
+      window.print();
+    }).catch(function (e) { toast(e.message, 'error', 6000); });
+  }
+
+  load();
+}
+
+/* ------------------------------------------------------------------ «حركات الصنف» */
+/**
+ * Every movement of one item, oldest first (client: «تاريخ إدخال الصنف وتاريخ صرفه»).
+ * Opened from the item's details only. Period (من / إلى) and size filter the rows, and a
+ * line above the table gives what came in and went out in that period.
+ */
+function openItemHistory(itemId) {
+  Api.call('items.history', { itemId: itemId }).then(function (d) {
+    var it = d.item;
+    var sizeSel = it.noSize ? null : selectEl('ih-size', [{ value: '', label: 'كل المقاسات' }].concat(it.sizes.map(function (z) { return { value: z.sizeId, label: z.label }; })), '',
+      { class: 'select select-sm', style: 'width:auto' });
+    var note = h('div', { class: 'hint' });
+    var today = new Date().toISOString().slice(0, 10);
+    var fFrom = h('input', { id: 'ih-from', class: 'input', type: 'date', dir: 'ltr', max: today, style: 'width:auto;min-height:38px', 'aria-label': 'من تاريخ' });
+    var fTo = h('input', { id: 'ih-to', class: 'input', type: 'date', dir: 'ltr', max: today, style: 'width:auto;min-height:38px', 'aria-label': 'إلى تاريخ' });
+    var summary = h('div', { class: 'alert info', style: 'margin-bottom:12px' });
+    var countEl = h('span', { class: 'count' });
+    /** «من 01/11/2026 إلى 30/11/2026», «منذ البداية» … */
+    function periodText() {
+      if (fFrom.value && fTo.value) return 'من ' + Fmt.date(fFrom.value) + ' إلى ' + Fmt.date(fTo.value);
+      if (fFrom.value) return 'من ' + Fmt.date(fFrom.value) + ' حتى اليوم';
+      if (fTo.value) return 'منذ البداية حتى ' + Fmt.date(fTo.value);
+      return 'منذ البداية';
+    }
+    var tableBox = h('div', { class: 'table-wrap', style: 'border:1px solid var(--border);border-radius:14px' });
+    function visible() {
+      return d.lines.filter(function (l) {
+        return (!sizeSel || !sizeSel.value || l.sizeId === sizeSel.value) &&
+               (!fFrom.value || l.date >= fFrom.value) && (!fTo.value || l.date <= fTo.value);
+      });
+    }
+    function sizeText() { return sizeSel && sizeSel.value ? 'المقاس: ' + sizeSel.options[sizeSel.selectedIndex].text : (it.noSize ? '' : 'كل المقاسات'); }
+    /** One unit per item, so the period's quantities add up. */
+    function summaryText(rows) {
+      var inQ = 0, outQ = 0;
+      rows.forEach(function (l) { if (l.type === 'IN') inQ += l.qty; else outQ += l.qty; });
+      var parts = []; // a user who sees only one side gets only that side's total
+      if (!d.partial || App.can('in.view')) parts.push('وارد ' + Fmt.num(inQ));
+      if (!d.partial || App.can('out.view')) parts.push('منصرف ' + Fmt.num(outQ));
+      return 'خلال الفترة ' + periodText() + ': ' + parts.join(' — ') + ' ' + it.unit + (sizeText() ? ' (' + sizeText() + ')' : '');
+    }
+    function build(forPrint) {
+      var rows = visible();
+      var tbody = h('tbody');
+      rows.forEach(function (l) {
+        tbody.appendChild(h('tr', null, h('td', { class: 'nowrap' }, Fmt.date(l.date)), h('td', { class: 'nowrap' }, h('span', { class: 'ltr-num' }, l.txnNo)),
+          h('td', null, l.type === 'IN' ? 'توريد' : 'صرف'), it.noSize ? null : h('td', null, l.size || '—'),
+          h('td', null, l.type === 'IN' ? Fmt.num(l.qty) : '—'), h('td', null, l.type === 'OUT' ? Fmt.num(l.qty) : '—'),
+          h('td', null, l.by)));
+      });
+      return h('table', { class: forPrint ? 'print-tbl' : 'tbl' }, h('thead', null, h('tr', null, h('th', null, 'التاريخ'), h('th', null, 'رقم العملية'),
+        h('th', null, 'النوع'), it.noSize ? null : h('th', null, 'المقاس'), h('th', null, 'وارد'), h('th', null, 'منصرف'),
+        h('th', null, 'سجّلها'))), tbody);
+    }
+    function draw() {
+      var rows = visible(), filtered = (sizeSel && sizeSel.value) || fFrom.value || fTo.value;
+      clear(tableBox).appendChild(rows.length ? build(false) : emptyState('clock', 'لا توجد حركات',
+        filtered ? 'لا توجد حركات بهذا المقاس أو في هذه الفترة.' : 'لم تُسجَّل حركات على هذا الصنف.'));
+      summary.textContent = summaryText(rows);
+      countEl.textContent = rows.length + ' حركة';
+      note.textContent = d.partial ? 'تظهر الحركات المسموح لك بعرضها فقط حسب صلاحياتك.' : '';
+    }
+    if (sizeSel) sizeSel.addEventListener('change', draw);
+    [fFrom, fTo].forEach(function (x) { x.addEventListener('change', draw); });
+    function print() {
+      var now = new Date().toISOString();
+      var old = document.getElementById('print-root');
+      if (old) old.remove();
+      var root = h('div', { id: 'print-root', class: 'print-only' },
+        h('div', { class: 'print-head' },
+          h('div', null, h('h1', null, 'حركات الصنف: ' + it.name), h('div', null, (CATEGORY[it.category] || {}).label + ' · ' + it.unit +
+            (sizeText() ? ' · ' + sizeText() : '') + ' · الفترة: ' + periodText()), h('div', null, summaryText(visible()))),
+          h('div', null, 'طُبع بواسطة: ' + App.state.user.fullName, h('br'), Fmt.dateTime(now) + ' — ' + Fmt.hijri(now))),
+        build(true));
+      document.body.appendChild(root);
+      window.addEventListener('afterprint', function () { root.remove(); }, { once: true });
+      window.print();
+      return false; // keep the window open
+    }
+    draw();
+    openModal({
+      title: 'حركات الصنف: ' + it.name, icon: 'clock', wide: true,
+      body: h('div', null,
+        h('div', { class: 'toolbar', style: 'padding:0 0 12px;border:0' }, categoryPill(it.category), h('span', { class: 'muted' }, it.unit),
+          h('label', { class: 'from-filter' }, h('span', { class: 'muted' }, 'من'), fFrom),
+          h('label', { class: 'from-filter' }, h('span', { class: 'muted' }, 'إلى'), fTo),
+          sizeSel ? h('label', { class: 'from-filter' }, h('span', { class: 'muted' }, 'المقاس'), sizeSel) : null,
+          countEl),
+        summary, note, tableBox),
+      actions: [{ label: 'طباعة', icon: 'chart', onClick: print, close: false }, { label: 'إغلاق' }]
+    });
+  }).catch(function (e) { toast(e.message, 'error', 6000); });
+}
+function canSeeHistory() { return App.can('in.view') || App.can('out.view'); }
+
+/* ------------------------------------------------------------------ «فحص سلامة الأرصدة» (Admin, Stage 7) */
+var INTEGRITY_REASON = {
+  NO_HEADER: 'سطور حركة بلا عملية (عملية لم تكتمل)',
+  STATUS: 'حالة السطور لا تطابق حالة العملية',
+  COUNT: 'عدد السطور لا يطابق المسجّل في العملية'
+};
+/** Read-only check: recorded balances against the movements. Nothing is repaired automatically. */
+function openIntegrityCheck() {
+  return Api.call('system.integrity', {}).then(function (r) {
+    function tbl(heads, rows) {
+      return h('div', { class: 'table-wrap', style: 'border:1px solid var(--border);border-radius:14px;margin-bottom:16px' },
+        h('table', { class: 'tbl' }, h('thead', null, h('tr', null, heads.map(function (x) { return h('th', null, x); }))),
+          h('tbody', null, rows.map(function (cells) { return h('tr', null, cells.map(function (c) { return h('td', null, c); })); }))));
+    }
+    var parts = [];
+    if (r.ok) {
+      parts.push(h('div', { class: 'alert info' }, icon('check'), h('div', null, h('b', null, 'كل الأرصدة سليمة. '),
+        'كل رصيد مسجّل يطابق حركات التوريد والصرف (عدد الأرصدة المفحوصة: ' + Fmt.num(r.checked) + ').')));
+    } else {
+      if (r.balances.length || r.txns.length) {
+        parts.push(h('div', { class: 'alert warn' }, icon('alert'), h('div', null,
+          h('b', null, 'توجد بيانات تحتاج مراجعة. '), 'لم يُصلَح شيء تلقائيًا. أرسل صورة من هذه النتيجة للمسؤول الفني، ',
+          'وتجنّب تسجيل حركات على الأصناف المذكورة حتى تُراجَع.')));
+      }
+      if (r.balances.length) {
+        parts.push(h('h4', null, 'أرصدة لا تطابق الحركات (' + Fmt.num(r.balances.length) + ')'));
+        parts.push(tbl(['الصنف', 'المقاس', 'الرصيد المسجّل', 'الرصيد حسب الحركات'], r.balances.map(function (b) {
+          return [b.item, b.size || '—', b.recorded === null ? 'غير موجود' : Fmt.num(b.recorded) + ' ' + b.unit, Fmt.num(b.expected) + ' ' + b.unit];
+        })));
+      }
+      if (r.txns.length) {
+        parts.push(h('h4', null, 'عمليات غير متسقة (' + Fmt.num(r.txns.length) + ')'));
+        parts.push(tbl(['رقم العملية', 'المشكلة'], r.txns.map(function (t) {
+          return [h('span', { class: 'ltr-num' }, t.txnNo), INTEGRITY_REASON[t.reason] || t.reason];
+        })));
+      }
+      if (r.settings.length) {
+        parts.push(h('h4', null, 'إعدادات مكتوبة بقيمة غير صالحة'));
+        parts.push(h('p', { class: 'hint' }, 'النظام يتجاهل هذه القيم ويستخدم القيمة الافتراضية. صحّحها في ورقة «إعدادات النظام»؛ يُطبَّق التعديل خلال 10 دقائق.'));
+        parts.push(tbl(['الإعداد', 'المكتوب في الورقة', 'المستخدم الآن'], r.settings.map(function (x) {
+          return [x.label, x.written === '' ? '(فارغ)' : x.written, Fmt.num(x.used)];
+        })));
+      }
+    }
+    parts.push(h('p', { class: 'muted', style: 'font-size:12.5px;margin:0' }, 'وقت الفحص: ' + Fmt.dateTime(r.checkedAt)));
+    openModal({ title: 'فحص سلامة الأرصدة', icon: 'shield', tone: r.ok ? 'tone-teal' : 'tone-gold', wide: !r.ok, body: h('div', null, parts) });
+  }).catch(function (e) { toast(e.message, 'error', 6000); });
+}
+
+App.views.in = function (el) { txnScreen('IN', el); };
+App.views.out = function (el) { txnScreen('OUT', el); };
+</script>

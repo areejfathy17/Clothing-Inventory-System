@@ -1,0 +1,491 @@
+<script>
+'use strict';
+/* ==========================================================================
+ * Views: login, password screens, home, users & permissions, placeholders.
+ * ========================================================================== */
+
+/* ------------------------------------------------------------------ form building blocks */
+function field(label, control, opts) {
+  opts = opts || {};
+  var input = control.querySelector ? (control.matches('input,select') ? control : control.querySelector('input,select')) : control;
+  return h('div', { class: 'field' },
+    h('label', { for: input && input.id }, label, opts.required ? h('span', { class: 'req', 'aria-hidden': 'true' }, '*') : null),
+    control,
+    opts.extra || null,
+    opts.hint ? h('div', { class: 'hint' }, opts.hint) : null);
+}
+
+/** Text input with an optional leading icon. */
+function inputControl(id, ic, attrs) {
+  var input = h('input', Object.assign({ id: id, class: 'input', type: 'text', autocomplete: 'off', spellcheck: 'false' }, attrs || {}));
+  var wrap = h('div', { class: 'control' + (ic ? ' has-lead' : '') }, ic ? h('span', { class: 'lead' }, icon(ic)) : null, input);
+  wrap.input = input;
+  return wrap;
+}
+
+/** Password input: lock icon + an icon-only show/hide button. */
+function passwordControl(id, autocomplete, placeholder) {
+  var input = h('input', { id: id, class: 'input', type: 'password', autocomplete: autocomplete || 'current-password',
+                           placeholder: placeholder || '', spellcheck: 'false' });
+  var eye = h('button', { class: 'eye-btn', type: 'button', 'aria-label': 'إظهار كلمة المرور', 'aria-pressed': 'false' }, icon('eye'));
+  eye.addEventListener('click', function () {
+    var show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    clear(eye).appendChild(icon(show ? 'eyeOff' : 'eye'));
+    eye.setAttribute('aria-label', show ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور');
+    eye.setAttribute('aria-pressed', show ? 'true' : 'false');
+    input.focus();
+  });
+  var wrap = h('div', { class: 'control has-lead has-trail' }, h('span', { class: 'lead' }, icon('lock')), input, h('span', { class: 'trail' }, eye));
+  wrap.input = input;
+  return wrap;
+}
+
+/* ------------------------------------------------------------------ auth layout */
+function authLayout(formBox) {
+  return h('div', { class: 'auth' },
+    h('section', { class: 'auth-brand', 'aria-hidden': 'true' },
+      h('div', { class: 'brand-tile' }, icon('shirt')),
+      h('div', { class: 'kicker' }, 'نظام إدارة المخزون'),
+      h('h1', null, 'نظام إدارة مخزون الكسوة'),
+      h('p', { class: 'lead-text' }, 'منصة متكاملة لإدارة أصناف الكسوة ومقاساتها، وتوثيق عمليات التوريد والصرف للذكور والإناث، مع أرصدة دقيقة وتقارير موثوقة.'),
+      h('ul', { class: 'feature-list' },
+        ['متابعة الأرصدة حسب الصنف والمقاس والموسم', 'توثيق دقيق لعمليات التوريد والصرف',
+         'تنبيهات للأصناف منخفضة الرصيد والنافدة', 'صلاحيات تفصيلية وسجل تدقيق لكل عملية']
+          .map(function (t) { return h('li', null, h('span', { class: 'tick' }, icon('check')), t); })),
+      h('div', { class: 'foot' }, 'منصة داخلية آمنة · الدخول للمستخدمين المصرّح لهم فقط')),
+    h('section', { class: 'auth-form' }, formBox));
+}
+
+/* ------------------------------------------------------------------ login */
+App.views.login = function (root, notice) {
+  var err = h('div', { 'aria-live': 'assertive' });
+  var user = inputControl('lg-user', 'user', { autocomplete: 'username', placeholder: 'أدخل اسم المستخدم', maxlength: '30', autocapitalize: 'none' });
+  var pw = passwordControl('lg-pass', 'current-password', 'أدخل كلمة المرور');
+  var submit = h('button', { class: 'btn btn-primary btn-lg btn-block', type: 'submit' }, icon('login', 'flip-rtl'), 'تسجيل الدخول');
+  var forgot = h('button', { class: 'link', type: 'button' }, 'نسيت كلمة المرور؟');
+  var form = h('form', { novalidate: true, class: 'auth-box' },
+    h('div', { class: 'auth-icon' }, icon('shirt')),
+    h('h2', null, 'مرحبًا بعودتك'),
+    h('p', { class: 'sub' }, 'سجّل الدخول للمتابعة إلى نظام إدارة المخزون'),
+    h('div', null,
+      notice ? h('div', { class: 'alert info', role: 'status' }, icon('info'), h('div', null, notice)) : null,
+      err,
+      field('اسم المستخدم', user),
+      field('كلمة المرور', pw),
+      submit,
+      h('div', { class: 'auth-links' }, forgot)));
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    clear(err);
+    if (!user.input.value.trim() || !pw.input.value) {
+      showError(err, { message: 'يرجى إدخال اسم المستخدم وكلمة المرور.' });
+      return;
+    }
+    busy(submit, function () {
+      return Api.call('auth.login', { username: user.input.value, password: pw.input.value })
+        .then(function (data) { App.onLogin(data); })
+        .catch(function (e2) { pw.input.value = ''; showError(err, e2); pw.input.focus(); });
+    });
+  });
+  forgot.addEventListener('click', function () {
+    openModal({ title: 'نسيت كلمة المرور؟', icon: 'key',
+      body: h('p', { style: 'margin:0;color:var(--text-2)' }, 'لأسباب أمنية لا تتم استعادة كلمة المرور ذاتيًا. يرجى التواصل مع مدير النظام لإعادة تعيينها بعد التحقق من هويتك.'),
+      actions: [{ label: 'حسنًا', kind: 'primary' }] });
+  });
+  clear(root).appendChild(authLayout(form));
+  setTimeout(function () { user.input.focus(); }, 80);
+};
+
+/* ------------------------------------------------------------------ password form */
+function passwordForm(opts) {
+  var err = h('div', { 'aria-live': 'assertive' });
+  var cur = passwordControl('pf-current', 'current-password');
+  var next = passwordControl('pf-new', 'new-password');
+  var conf = passwordControl('pf-confirm', 'new-password');
+  var meter = h('div', { class: 'strength', 'data-score': '0', 'aria-hidden': 'true' }, h('span'), h('span'), h('span'), h('span'));
+  var meterLabel = h('div', { class: 'strength-label' });
+  var labels = ['', 'ضعيفة', 'متوسطة', 'جيدة', 'قوية'];
+  next.input.addEventListener('input', function () {
+    var s = passwordScore(next.input.value);
+    meter.setAttribute('data-score', String(s));
+    meterLabel.textContent = s ? 'قوة كلمة المرور: ' + labels[s] : '';
+  });
+  var submit = h('button', { class: 'btn btn-primary ' + (opts.forced ? 'btn-lg btn-block' : ''), type: 'submit' }, icon('check'), 'حفظ كلمة المرور');
+  var idem = uuid();
+  var form = h('form', { novalidate: true },
+    err,
+    field(opts.forced ? 'كلمة المرور المؤقتة' : 'كلمة المرور الحالية', cur, { required: true }),
+    field('كلمة المرور الجديدة', next, { required: true, extra: h('div', null, meter, meterLabel),
+      hint: 'لا تقل عن 10 أحرف. يُسمح بالعربية والإنجليزية والأرقام والرموز والمسافات، ويُفضَّل استخدام جملة سهلة التذكر مثل: نخلة-زرقاء-تمشي-7' }),
+    field('تأكيد كلمة المرور الجديدة', conf, { required: true }),
+    submit);
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    clear(err);
+    if (!cur.input.value || !next.input.value) { showError(err, { message: 'يرجى تعبئة جميع الحقول.' }); return; }
+    if (next.input.value !== conf.input.value) { showError(err, { message: 'كلمتا المرور الجديدتان غير متطابقتين.' }); conf.input.focus(); return; }
+    busy(submit, function () {
+      return Api.call('auth.changePassword', { current: cur.input.value, next: next.input.value }, { write: true, idem: idem })
+        .then(function () { idem = uuid(); opts.onDone(); })
+        .catch(function (e2) { showError(err, e2); });
+    });
+  });
+  return form;
+}
+
+App.views.forcePassword = function (root) {
+  var logout = h('button', { class: 'link', type: 'button' }, 'تسجيل الخروج');
+  logout.addEventListener('click', function () { App.logout(); });
+  var box = h('div', { class: 'auth-box' },
+    h('div', { class: 'auth-icon' }, icon('key')),
+    h('h2', null, 'تعيين كلمة مرور جديدة'),
+    h('p', { class: 'sub' }, 'تستخدم الآن كلمة مرور مؤقتة. اختر كلمة مرور جديدة خاصة بك قبل المتابعة.'),
+    passwordForm({ forced: true, onDone: function () {
+      App.state.user.mustChangePassword = false;
+      App.persist();
+      toast('تم تعيين كلمة المرور بنجاح. مرحبًا بك!', 'success');
+      App.go('home');
+    } }),
+    h('div', { class: 'auth-links' }, logout));
+  clear(root).appendChild(authLayout(box));
+};
+
+App.views.account = function (el) {
+  clear(el).appendChild(h('div', { class: 'page' },
+    h('div', { class: 'card', style: 'max-width:620px' },
+      h('div', { class: 'card-head' }, h('div', null, h('h3', null, 'تغيير كلمة المرور'),
+        h('p', null, 'بعد التغيير سيتم تسجيل خروجك من أي جهاز آخر.'))),
+      h('div', { class: 'card-body', style: 'padding-top:0' },
+        passwordForm({ forced: false, onDone: function () {
+          toast('تم تغيير كلمة المرور بنجاح، وتم تسجيل الخروج من الأجهزة الأخرى.', 'success', 6000);
+          App.go('home');
+        } })))));
+};
+
+/* ------------------------------------------------------------------ home */
+App.views.home = function (el) {
+  var u = App.state.user;
+  var last = App.state.lastLoginAt;
+  var now = new Date().toISOString();
+  var tiles = h('div', { class: 'tiles' });
+  NAV.forEach(function (n) {
+    // hidden routes (e.g. «حسابي») are reached from the user menu, not shown as tiles
+    if (!n.route || n.route === 'home' || n.hidden || !navAllowed(n)) return;
+    tiles.appendChild(h('button', { class: 'tile', type: 'button', onClick: function () { App.go(n.route); } },
+      h('div', { class: 'ico ' + (n.tone || 'tone-teal') }, icon(n.icon)),
+      h('div', null, h('b', null, n.label), h('small', null, n.soon ? 'قيد الإنشاء — قريبًا' : n.desc || ''))));
+  });
+  clear(el).appendChild(stagger(h('div', null,
+    h('section', { class: 'hero' },
+      h('h2', null, 'مرحبًا، ' + u.fullName),
+      h('p', null, u.role === 'ADMIN' ? 'لديك صلاحيات مدير النظام الكاملة.' : 'هذه الأقسام المتاحة لك حسب صلاحياتك.'),
+      h('div', { class: 'meta' },
+        h('span', null, icon('calendar'), Fmt.weekday(now) + ' ' + Fmt.date(now) + 'م — ' + Fmt.hijri(now)),
+        h('span', null, icon('clock'), last ? 'آخر دخول: ' + Fmt.dateTime(last) : 'أول تسجيل دخول لك'))),
+    h('h3', { class: 'section-title' }, 'الأقسام المتاحة لك'),
+    tiles.children.length ? stagger(tiles) : h('div', { class: 'card' }, emptyState('lock', 'لا توجد أقسام متاحة', 'لم تُمنح لحسابك أي صلاحيات بعد. تواصل مع مدير النظام.')))));
+};
+
+App.views.soon = function (el, item) {
+  clear(el).appendChild(h('div', { class: 'page card' },
+    emptyState('wrench', 'هذه الصفحة قيد الإنشاء', 'سيتوفر قسم «' + item.label + '» في مرحلة قادمة من المشروع.')));
+};
+
+/* ------------------------------------------------------------------ users */
+var USER_STATE = {
+  ACTIVE: { label: 'نشط', cls: 'ok' },
+  PENDING_FIRST_LOGIN: { label: 'بانتظار أول دخول', cls: 'info' },
+  TEMP_EXPIRED: { label: 'انتهت كلمة المرور المؤقتة', cls: 'warn' },
+  DISABLED: { label: 'معطّل', cls: 'off' }
+};
+
+App.views.users = function (el) {
+  var list = [], meta = null;
+  var search = inputControl('us-search', 'search', { placeholder: 'ابحث بالاسم أو اسم المستخدم…', type: 'search' });
+  var filter = h('select', { class: 'select select-sm', style: 'width:auto', 'aria-label': 'تصفية حسب الحالة' },
+    h('option', { value: 'active' }, 'النشطون'), h('option', { value: 'disabled' }, 'المعطّلون'), h('option', { value: 'all' }, 'الكل'));
+  var count = h('span', { class: 'count' });
+  var body = h('div', { class: 'table-wrap' }, skeletonRows(4));
+  var addBtn = h('button', { class: 'btn btn-primary', type: 'button' }, icon('userPlus'), 'إضافة مستخدم');
+
+  clear(el).appendChild(h('div', { class: 'page card' },
+    h('div', { class: 'card-head' },
+      h('div', null, h('h3', null, 'المستخدمون'), h('p', null, 'إدارة حسابات الموظفين وحالاتها وصلاحياتها')),
+      addBtn),
+    h('div', { class: 'toolbar' }, h('div', { class: 'grow' }, search), filter, count),
+    body));
+
+  /**
+   * Stale-while-revalidate: show the last known list instantly, refresh in the
+   * background. First visit: ONE request (users.page) for list + metadata.
+   */
+  function load() {
+    var cached = App.cache.usersPage;
+    if (cached) {
+      list = cached.users; meta = cached.meta; render();
+      return Api.call('users.list').then(function (users) { list = users; remember(); render(); })
+        .catch(function (e) { toast(e.message, 'error'); });
+    }
+    clear(body).appendChild(skeletonRows(4));
+    return Api.call('users.page')
+      .then(function (r) { list = r.users; meta = r.meta; remember(); render(); })
+      .catch(function (e) { clear(body).appendChild(h('div', { class: 'card-body' }, errorBox(e))); });
+  }
+  function remember() { App.cache.usersPage = { users: list, meta: meta }; }
+  /** Apply the fresh user returned by an action: no list reload needed. */
+  function upsert(user) {
+    if (!user) return;
+    var i = list.findIndex(function (x) { return x.userId === user.userId; });
+    if (i >= 0) list[i] = user; else list.push(user);
+    remember(); render();
+  }
+
+  function render() {
+    var active = list.filter(function (u) { return u.status === 'ACTIVE'; }).length;
+    count.textContent = 'المستخدمون النشطون: ' + active + ' من ' + meta.maxActiveUsers;
+    var q = search.input.value.trim().toLowerCase();
+    var rows = list.filter(function (u) {
+      if (filter.value === 'active' && u.status !== 'ACTIVE') return false;
+      if (filter.value === 'disabled' && u.status === 'ACTIVE') return false;
+      return !q || u.fullName.toLowerCase().indexOf(q) >= 0 || u.username.indexOf(q) >= 0;
+    });
+    if (!rows.length) { clear(body).appendChild(emptyState('users', 'لا يوجد مستخدمون مطابقون', 'جرّب تغيير البحث أو التصفية.')); return; }
+    var tbody = h('tbody');
+    rows.forEach(function (u, i) { var tr = row(u); tr.style.animationDelay = (i * 35) + 'ms'; tbody.appendChild(tr); });
+    clear(body).appendChild(h('table', { class: 'tbl' },
+      h('thead', null, h('tr', null, h('th', null, 'المستخدم'), h('th', null, 'المسمى الوظيفي'), h('th', null, 'الحالة'),
+        h('th', null, 'آخر دخول'), h('th', { style: 'text-align:left' }, 'الإجراءات'))),
+      tbody));
+  }
+
+  function iconBtn(ic, tip, fn, cls) {
+    return h('button', { class: 'icon-btn' + (cls ? ' ' + cls : ''), type: 'button', 'data-tip': tip, 'aria-label': tip, onClick: fn }, icon(ic));
+  }
+
+  function row(u) {
+    var st = USER_STATE[u.state] || USER_STATE.ACTIVE;
+    var isAdmin = u.role === 'ADMIN';
+    var isSelf = u.userId === App.state.user.userId;
+    var actions = h('div', { class: 'row-actions' });
+    actions.appendChild(iconBtn('edit', 'تعديل البيانات', function () { userForm(u); }));
+    if (!isAdmin) {
+      actions.appendChild(iconBtn('shield', 'الصلاحيات', function () { permissionsEditor(u); }));
+      if (u.status === 'ACTIVE') actions.appendChild(iconBtn('reset', 'إعادة تعيين كلمة المرور', function () { resetPassword(u); }));
+      if (u.locked) actions.appendChild(iconBtn('unlock', 'فتح القفل', function () { simpleAction('users.unlock', u, 'تم فتح قفل الحساب.'); }, 'success'));
+      if (!isSelf) {
+        actions.appendChild(u.status === 'ACTIVE'
+          ? iconBtn('ban', 'تعطيل الحساب (إيقاف مؤقت)', function () { toggleStatus(u, false); })
+          : iconBtn('checkCircle', 'تفعيل الحساب', function () { toggleStatus(u, true); }, 'success'));
+        actions.appendChild(iconBtn('trash', 'حذف المستخدم', function () { deleteUser(u); }, 'danger'));
+      }
+    }
+    return h('tr', null,
+      h('td', null, h('div', { class: 'cell-user' }, h('span', { class: 'avatar sm' }, Fmt.initials(u.fullName)),
+        h('div', null, h('b', null, u.fullName, isAdmin ? h('span', { class: 'badge teal plain', style: 'margin-inline-start:8px' }, 'مدير النظام') : null),
+          h('small', { class: 'ltr' }, '@' + u.username)))),
+      h('td', null, u.jobTitle || h('span', { class: 'muted' }, '—')),
+      h('td', null, h('span', { class: 'badge ' + st.cls }, st.label),
+        u.locked ? h('span', { class: 'badge bad', style: 'margin-inline-start:6px' }, 'مقفل مؤقتًا') : null),
+      h('td', { class: 'nowrap' }, u.lastLoginAt ? h('div', null, h('div', null, Fmt.date(u.lastLoginAt)), h('small', { class: 'muted' }, Fmt.time(u.lastLoginAt))) : h('span', { class: 'muted' }, 'لم يسجّل الدخول بعد')),
+      h('td', null, actions));
+  }
+
+  function simpleAction(action, u, okMsg, extra) {
+    return Api.call(action, Object.assign({ userId: u.userId }, extra || {}), { write: true })
+      .then(function (r) { toast(okMsg, 'success'); upsert(r.user); return r; })
+      .catch(function (e) { toast(e.message, 'error', 6000); if (e.code === 'ERR-SYS-CONFLICT') load(); });
+  }
+
+  function toggleStatus(u, enable) {
+    confirmDialog({
+      title: enable ? 'تفعيل الحساب' : 'تعطيل الحساب', danger: !enable, icon: enable ? 'checkCircle' : 'ban', ok: enable ? 'تفعيل' : 'تعطيل',
+      message: enable ? 'سيتمكن «' + u.fullName + '» من تسجيل الدخول مرة أخرى بصلاحياته السابقة.'
+                      : 'سيُوقف حساب «' + u.fullName + '» ويُسجَّل خروجه فورًا من جميع الأجهزة. لا يُحذف الحساب ويبقى سجله محفوظًا.'
+    }).then(function (ok) {
+      if (ok) simpleAction(enable ? 'users.enable' : 'users.disable', u, enable ? 'تم تفعيل الحساب.' : 'تم تعطيل الحساب.', { version: u.version });
+    });
+  }
+
+  /** Smart delete: permanent if the user never used the system, otherwise disabled. */
+  function deleteUser(u) {
+    confirmDialog({
+      title: 'حذف المستخدم', danger: true, icon: 'trash', ok: 'حذف',
+      message: 'إذا لم يسبق لـ«' + u.fullName + '» تسجيل الدخول أو تنفيذ أي عملية فسيُحذف نهائيًا. ' +
+               'أما إذا كان له سجل في النظام فسيُعطَّل حسابه فقط، ويبقى اسمه ظاهرًا في عملياته السابقة.'
+    }).then(function (ok) {
+      if (!ok) return;
+      Api.call('users.delete', { userId: u.userId, version: u.version }, { write: true })
+        .then(function (r) {
+          if (r.mode === 'DELETED') {
+            list = list.filter(function (x) { return x.userId !== u.userId; });
+            remember(); render();
+            toast('تم حذف المستخدم نهائيًا.', 'success');
+          } else {
+            upsert(r.user);
+            toast('للمستخدم سجل في النظام، لذلك تم تعطيل حسابه بدلًا من حذفه حفاظًا على السجل.', '', 7000);
+          }
+        })
+        .catch(function (e) { toast(e.message, 'error', 6000); if (e.code === 'ERR-SYS-CONFLICT') load(); });
+    });
+  }
+
+  function resetPassword(u) {
+    confirmDialog({
+      title: 'إعادة تعيين كلمة المرور', danger: true, icon: 'reset', ok: 'إعادة التعيين',
+      message: 'ستُنشأ كلمة مرور مؤقتة جديدة لـ«' + u.fullName + '» ويُسجَّل خروجه من جميع الأجهزة. تأكّد من هوية الموظف قبل المتابعة.'
+    }).then(function (ok) {
+      if (!ok) return;
+      Api.call('users.resetPassword', { userId: u.userId }, { write: true })
+        .then(function (r) { upsert(r.user); tempPasswordModal('تمت إعادة تعيين كلمة المرور', u, r.tempPassword); })
+        .catch(function (e) { toast(e.message, 'error', 6000); });
+    });
+  }
+
+  function userForm(u) {
+    var isNew = !u;
+    var err = h('div');
+    var username = inputControl('uf-username', 'user', { maxlength: '30', value: isNew ? '' : u.username, disabled: !isNew,
+                                                         placeholder: 'مثال: noura.otaibi', autocapitalize: 'none', dir: 'ltr' });
+    var fullName = inputControl('uf-fullname', null, { maxlength: '100', value: isNew ? '' : u.fullName, placeholder: 'الاسم الثلاثي للموظف' });
+    var jobTitle = inputControl('uf-job', null, { maxlength: '100', value: isNew ? '' : (u.jobTitle || ''), placeholder: 'مثال: أمينة مخزن' });
+    var preset = h('select', { id: 'uf-preset', class: 'select' }, h('option', { value: '' }, 'بدون صلاحيات (تُضبط لاحقًا)'),
+      meta.presets.map(function (p) { return h('option', { value: p.key }, p.label); }));
+    var idem = uuid();
+    openModal({
+      title: isNew ? 'إضافة مستخدم جديد' : 'تعديل بيانات المستخدم', icon: isNew ? 'userPlus' : 'edit',
+      body: h('div', null, err,
+        field('اسم المستخدم', username, { required: true,
+          hint: isNew ? 'من 3 إلى 30 حرفًا إنجليزيًا أو رقمًا، ويُسمح بالنقطة والشرطة السفلية. لا يمكن تغييره لاحقًا.' : 'لا يمكن تغيير اسم المستخدم.' }),
+        field('الاسم الكامل', fullName, { required: true }),
+        field('المسمى الوظيفي', jobTitle),
+        isNew ? field('الصلاحيات المبدئية', preset, { hint: 'نقطة بداية فقط؛ يمكن ضبط الصلاحيات بالتفصيل بعد الإنشاء.' }) : null),
+      actions: [
+        { label: isNew ? 'إنشاء المستخدم' : 'حفظ التعديلات', kind: 'primary', icon: 'check', onClick: function () {
+          clear(err);
+          var req = isNew
+            ? Api.call('users.create', { username: username.input.value, fullName: fullName.input.value, jobTitle: jobTitle.input.value, preset: preset.value || null }, { write: true, idem: idem })
+            : Api.call('users.update', { userId: u.userId, fullName: fullName.input.value, jobTitle: jobTitle.input.value, version: u.version }, { write: true, idem: idem });
+          return req.then(function (r) {
+            upsert(r.user);
+            if (!isNew) { toast('تم حفظ التعديلات.', 'success'); return; }
+            if (r.duplicate) { toast('تم إنشاء هذا المستخدم مسبقًا. يمكنك إعادة تعيين كلمة المرور إن لزم.', '', 7000); return; }
+            setTimeout(function () { tempPasswordModal('تم إنشاء المستخدم بنجاح', { username: r.username, fullName: fullName.input.value }, r.tempPassword); }, 60);
+          }).catch(function (e) { showError(err, e); return Promise.reject(e); });
+        } },
+        { label: 'إلغاء' }
+      ]
+    });
+  }
+
+  function permissionsEditor(u) {
+    var host = h('div', null, skeletonRows(5));
+    var state = {}, version = u.version;
+    var idem = uuid();
+    var err = h('div');
+    openModal({
+      title: 'صلاحيات ' + u.fullName, icon: 'shield', wide: true, body: h('div', null, err, host),
+      actions: [
+        { label: 'حفظ الصلاحيات', kind: 'primary', icon: 'check', onClick: function () {
+          clear(err);
+          return Api.call('users.setPermissions', { userId: u.userId, permissions: state, version: version }, { write: true, idem: idem })
+            .then(function (r) { toast('تم حفظ الصلاحيات، وتُطبَّق فورًا.', 'success'); upsert(r.user); })
+            .catch(function (e) { showError(err, e); return Promise.reject(e); });
+        } },
+        { label: 'إلغاء' }
+      ]
+    });
+    Api.call('users.getPermissions', { userId: u.userId }).then(function (r) {
+      state = Object.assign({}, r.permissions);
+      version = r.version;
+      draw();
+    }).catch(function (e) { clear(host).appendChild(errorBox(e)); });
+
+    var COLS = [['view', 'عرض'], ['add', 'إضافة / إدارة'], ['cancel', 'إلغاء'], ['print', 'طباعة']]; // no «تعديل»: saved transactions are never edited
+    function colOf(d) {
+      return /\.view$/.test(d.key) ? 'view' : /\.(add|manage)$/.test(d.key) ? 'add'
+        : /\.cancel$/.test(d.key) ? 'cancel' : /\.print$/.test(d.key) ? 'print' : null;
+    }
+    function setPerm(d, level) {
+      if (level) {
+        state[d.key] = level;
+        if (d.requires) state[d.requires] = 'YES';
+      } else {
+        delete state[d.key];
+        meta.permissions.forEach(function (x) { if (x.requires === d.key) delete state[x.key]; }); // dependants need the view
+      }
+      draw();
+    }
+    function control(d) {
+      var label = d.section + ' — ' + d.label;
+      if (d.levels.length > 1) {
+        var sel = h('select', { class: 'select select-sm', style: 'width:auto;min-width:130px', 'aria-label': label },
+          h('option', { value: '' }, 'لا'), h('option', { value: 'OWN' }, 'حركاته فقط'), h('option', { value: 'ALL' }, 'كل الحركات'));
+        sel.value = state[d.key] || '';
+        sel.addEventListener('change', function () { setPerm(d, sel.value); });
+        return sel;
+      }
+      var cb = h('input', { type: 'checkbox', checked: !!state[d.key], 'aria-label': label });
+      cb.addEventListener('change', function () { setPerm(d, cb.checked ? 'YES' : ''); });
+      return h('label', { class: 'switch' }, cb, h('span', { class: 'track' }));
+    }
+    function draw() {
+      var sections = [], bySection = {}, special = [];
+      meta.permissions.forEach(function (d) {
+        if (!colOf(d)) { special.push(d); return; }
+        if (!bySection[d.section]) { bySection[d.section] = {}; sections.push(d.section); }
+        bySection[d.section][colOf(d)] = d;
+      });
+      var presets = h('div', { class: 'presets' }, h('span', { class: 'lbl' }, 'قوالب جاهزة:'),
+        meta.presets.map(function (p) {
+          return h('button', { class: 'pill-btn', type: 'button', onClick: function () { state = Object.assign({}, p.perms); draw(); } }, p.label);
+        }),
+        h('button', { class: 'pill-btn', type: 'button', onClick: function () { state = {}; draw(); } }, 'مسح الكل'));
+      var tbody = h('tbody');
+      sections.forEach(function (s) {
+        tbody.appendChild(h('tr', null, h('td', null, s), COLS.map(function (c) {
+          var d = bySection[s][c[0]];
+          return h('td', null, d ? control(d) : h('span', { class: 'na' }, '—'));
+        })));
+      });
+      clear(host).appendChild(h('div', null, presets,
+        h('div', { class: 'table-wrap', style: 'border:1px solid var(--border);border-radius:14px' }, h('table', { class: 'tbl perm-grid' },
+          h('thead', null, h('tr', null, h('th', null, 'القسم'), COLS.map(function (c) { return h('th', null, c[1]); }))), tbody)),
+        special.map(function (d) { return h('div', { class: 'special-perm' }, control(d), d.label); }),
+        h('div', { class: 'alert info', style: 'margin:16px 0 0' }, icon('info'),
+          h('div', null, 'منح أي إجراء يمنح صلاحية العرض المرتبطة به تلقائيًا. «إضافة التوريد» تشمل إضافة مقاس وصل لأول مرة من مقاسات مجموعة الصنف. إدارة المستخدمين والصلاحيات لمدير النظام فقط ولا يمكن منحها.'))));
+    }
+  }
+
+  addBtn.addEventListener('click', function () { if (meta) userForm(null); });
+  search.input.addEventListener('input', function () { if (meta) render(); });
+  filter.addEventListener('change', function () { if (meta) render(); });
+  load();
+};
+
+/** Shows a temporary password ONCE, with a copy button. */
+function tempPasswordModal(title, u, temp) {
+  var copyBtn = h('button', { class: 'btn btn-sm', type: 'button' }, icon('copy'), 'نسخ');
+  var value = h('span', { class: 'mono ltr' }, temp);
+  copyBtn.addEventListener('click', function () {
+    var done = function () { clear(copyBtn).appendChild(icon('check')); copyBtn.appendChild(document.createTextNode('تم النسخ')); };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(temp).then(done).catch(selectIt);
+    else selectIt();
+  });
+  function selectIt() {
+    var r = document.createRange(); r.selectNodeContents(value);
+    var s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+    clear(copyBtn).appendChild(document.createTextNode('محدّدة — انسخ بـ Ctrl+C'));
+  }
+  openModal({
+    title: title, icon: 'key', tone: 'tone-gold', dismissible: false,
+    body: h('div', null,
+      h('div', { class: 'alert warn' }, icon('alert'), h('div', null, 'لن تظهر كلمة المرور هذه مرة أخرى. سلّمها للموظف شخصيًا ولا ترسلها لأي شخص آخر.')),
+      h('dl', { class: 'kv' }, h('dt', null, 'الموظف'), h('dd', null, u.fullName || '—'),
+        h('dt', null, 'اسم المستخدم'), h('dd', { class: 'ltr', style: 'text-align:right' }, u.username)),
+      h('div', { class: 'temp-pass' }, value, copyBtn),
+      h('p', { class: 'muted', style: 'margin:0;font-size:13px' }, 'صالحة لمدة 72 ساعة، ويجب على الموظف تغييرها عند أول تسجيل دخول.')),
+    actions: [{ label: 'تم', kind: 'primary', icon: 'check' }]
+  });
+}
+</script>
