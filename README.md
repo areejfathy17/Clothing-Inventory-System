@@ -84,6 +84,15 @@ Google Apps Script (V8), HtmlService, Google Sheets, CacheService / LockService 
 
 Areej Fathy: I gathered the requirements with the client, scoped the work, and made the system design and business-rule decisions. I tested and accepted every stage, then deployed the system, wrote the handover and user guides, and delivered it.
 
+## Client review
+
+Rated **5/5** by the client on Khamsat ([view the review](https://khamsat.com/user/areej_fathy/reviews/1156991)):
+
+> عمل رائع جدا في وقت وجيز وتفاصيل رائعة
+> *(Great work in a short time, with great attention to detail.)*
+
+<img src="docs/client-review-khamsat.png" alt="Client review on Khamsat, 5 stars" width="520">
+
 ## Run it yourself
 
 1. Create a Google Sheet, then open **Extensions → Apps Script**.
@@ -112,3 +121,4 @@ Local tests: `npm ci && npm test && npm run test:ui`.
 
 **دوري:** جمع المتطلبات مع العميل وتحديد نطاق العمل، واتخاذ قرارات التصميم وقواعد العمل، واختبار كل مرحلة واعتمادها، ثم النشر وكتابة دليلَي التسليم والمستخدم والتسليم النهائي.
 
+**تقييم العميل على خمسات (5 من 5):** «عمل رائع جدا في وقت وجيز وتفاصيل رائعة». [عرض التقييم](https://khamsat.com/user/areej_fathy/reviews/1156991)
